@@ -33,14 +33,14 @@ jobs:
     with:
       review_strategy: 'council'
       review_models: 'openrouter/deepseek/deepseek-v4.1-flash,openrouter/z-ai/glm-5.3-flash,openrouter/z-ai/glm-5.3-flash,openrouter/deepseek/deepseek-v4.1-flash'
-      validator_model: 'openrouter/deepseek/deepseek-v4.1-flash'
-      advisor_model: 'openrouter/z-ai/glm-5.3'
+      validator_model: 'openrouter/z-ai/glm-5.3'
+      advisor_model: 'openrouter/deepseek/deepseek-v4-pro-0813'
       validator_review_failover_model: 'openrouter/deepseek/deepseek-v4.1-flash'
-      validator_failover_model: 'openrouter/z-ai/glm-5.3'
+      validator_failover_model: 'openrouter/deepseek/deepseek-v4.1-flash'
       thinking: 'high'
       severity_threshold: 'important'
       max_cost_usd: '1.00'
-      cost_rates: 'openrouter/deepseek/deepseek-v4.1-flash=0.45:1.80,openrouter/z-ai/glm-5.3-flash=0.225:0.75,openrouter/z-ai/glm-5.3=1.40:4.40'
+      cost_rates: 'openrouter/deepseek/deepseek-v4.1-flash=0.45:1.80,openrouter/z-ai/glm-5.3-flash=0.225:0.75,openrouter/z-ai/glm-5.3=1.40:4.40,openrouter/deepseek/deepseek-v4-pro-0813=1.32:4.30'
 ```
 
 **Inputs:**
@@ -49,24 +49,24 @@ jobs:
 |-------|------|---------|-------------|
 | `review_strategy` | string | `council` | Review strategy: `council` (4 lenses + validator), `crosscheck`, or `solo`. |
 | `review_models` | string | `openrouter/deepseek/deepseek-v4.1-flash,openrouter/z-ai/glm-5.3-flash,openrouter/z-ai/glm-5.3-flash,openrouter/deepseek/deepseek-v4.1-flash` | Risk, Design, Tests and Operations in order. |
-| `validator_model` | string | `openrouter/deepseek/deepseek-v4.1-flash` | Synthesizes lens findings and posts the deduplicated review. This model also runs Risk and Operations. |
-| `advisor_model` | string | `openrouter/z-ai/glm-5.3` | EHAC-4082 independent audit, distinct from the reviewer models and primary validator. Keeps the validator-review budget and the existing DeepSeek V4.1 Flash audit failover. Empty reuses validator_model; off/none/false/disabled disables it. |
+| `validator_model` | string | `openrouter/z-ai/glm-5.3` | D-510 synthesis, independent of every lens's first-attempt model. |
+| `advisor_model` | string | `openrouter/deepseek/deepseek-v4-pro-0813` | D-510 independent audit, distinct from the reviewer models and primary validator. Uses the dated snapshot from EHAC-2635 and keeps the validator-review budget and DeepSeek V4.1 Flash audit failover. Empty reuses validator_model; off/none/false/disabled disables it. |
 | `validator_review_failover_model` | string | `openrouter/deepseek/deepseek-v4.1-flash` | **EHAC-2522 (elek eha-v1.7.0).** Pinned model the validator-review lane fails over to ONCE when its first attempt ends `invalid_output` or, since elek eha-v1.9.0 (EHAC-3644), `max_turns` (`provider_unavailable` keeps its next-distinct-model failover; `timeout` and `stall` never fail over on this lane). Evidence for `max_turns`: DeepSeek V4 Pro 0813 hit it at 60-61 turns as the advisor on eha_care #4866 (run 39234890907) and eha-care-infra #1206 (run 39243801784), each a runaway loop that breached its council. Must differ from the model that lane runs: `advisor_model` when set, otherwise `validator_model`. Empty disables the failover (elek's own default). **Guard:** a pinned failover makes elek's serial guard require `37 + 3 × run_timeout_seconds` when `validator_run_timeout_seconds` is unset, so a caller at `run_timeout_seconds: 900` needs `job_timeout_minutes` ≥ 46 (or this input set to `''`) before it re-pins. |
-| `validator_failover_model` | string | `openrouter/z-ai/glm-5.3` | EHAC-4082 synthesis-only failover on the same lens reports, once on stall, invalid_output or max_turns; never timeout. Must differ from validator_model. Preserves min(validator budget, live job clock minus 60 s), the existing floor and serial guard. A caller overriding validator_model to GLM 5.3 must choose another failover or disable it before re-pinning. |
+| `validator_failover_model` | string | `openrouter/deepseek/deepseek-v4.1-flash` | D-510 synthesis-only failover on the same lens reports, once on stall, invalid_output or max_turns. Must differ from validator_model. Preserves min(validator budget, live job clock minus 60 s), the existing floor and serial guard. A caller setting validator_model to DeepSeek V4.1 Flash must choose another failover or disable it before re-pinning. |
 | `thinking` | string | `high` | Requested Pi thinking: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Enabled-mode models request provider-default reasoning. |
 | `max_turns` | number | `40` | Maximum turns per reviewer, audit and synthesis attempt. |
 | `severity_threshold` | string | `important` | Minimum severity to post (`info`, `important`, `critical`). |
 | `max_cost_usd` | string | `1.00` | Per-PR cost guardrail; elek auto-downgrades council → crosscheck → solo on large diffs to stay within budget. |
-| `cost_rates` | string | `openrouter/deepseek/deepseek-v4.1-flash=0.45:1.80,openrouter/z-ai/glm-5.3-flash=0.225:0.75,openrouter/z-ai/glm-5.3=1.40:4.40` | USD per million uncached input and output tokens. Applies when the provider does not report a charge. |
+| `cost_rates` | string | `openrouter/deepseek/deepseek-v4.1-flash=0.45:1.80,openrouter/z-ai/glm-5.3-flash=0.225:0.75,openrouter/z-ai/glm-5.3=1.40:4.40,openrouter/deepseek/deepseek-v4-pro-0813=1.32:4.30` | USD per million uncached input and output tokens. Applies when the provider does not report a charge. |
 | `mode` | string | `review` | `review` and `review+edit` currently use the same read-only surface. |
 | `model` | string | `openrouter/deepseek/deepseek-v4.1-flash` | Single-model override for `solo` strategy; ignored under `council`. |
 | `trigger_phrase` | string | `@ai-review` | Comment phrase that triggers an on-demand review. |
 | `scope_paths` | string | (unset) | Comma-separated globs limiting which changed files are in scope. Evaluated **inside** this workflow, so an out-of-scope PR reports a green `NOT_REVIEWED` rather than no check run at all. Prefer this over a `paths:` filter on the caller — see the note below the table. |
 | `actor_filter` | string | (unset) | Allowlist of **human** actors. **Authoritative and exclusive when set**: `isActorAuthorized` returns the list result and never consults repo permissions, so anyone absent is denied. When unset, falls back to `OWNER`/`MEMBER`/`COLLABORATOR` and then a repo-permission lookup. |
 | `openrouter_provider_preferences` | string | (unset) | Routing JSON. The workflow always enforces the shared USD 1.40 prompt and USD 4.40 completion ceilings per million tokens. Caller preferences can lower either limit. |
-| `openrouter_model_max_tokens` | string | `{"openrouter/deepseek/deepseek-v4.1-flash":16384,"openrouter/z-ai/glm-5.3-flash":16384,"openrouter/z-ai/glm-5.3":16384}` | Per-model ceiling for visible and reasoning output combined. A lower Pi limit is preserved. |
+| `openrouter_model_max_tokens` | string | `{"openrouter/deepseek/deepseek-v4.1-flash":16384,"openrouter/z-ai/glm-5.3-flash":16384,"openrouter/z-ai/glm-5.3":16384,"openrouter/deepseek/deepseek-v4-pro-0813":16384}` | Per-model ceiling for visible and reasoning output combined. A lower Pi limit is preserved. |
 | `skip_repeated_council` | boolean | `true` | Reuse a complete review after a repeat plain `@ai-review` on the same PR head, base and workflow settings. |
-| `openrouter_model_reasoning_modes` | string | `{"openrouter/deepseek/deepseek-v4.1-flash":{"mode":"effort","max_tokens":8192},"openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":{"mode":"effort","max_tokens":8192}}` | Reasoning mode and budget for each default model. GLM Flash has 4,000 tokens. DeepSeek Flash and GLM 5.3 each have 8,192. |
+| `openrouter_model_reasoning_modes` | string | `{"openrouter/deepseek/deepseek-v4.1-flash":{"mode":"effort","max_tokens":8192},"openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":{"mode":"effort","max_tokens":8192},"openrouter/deepseek/deepseek-v4-pro-0813":{"mode":"effort","max_tokens":8192}}` | Reasoning mode and budget for each default model. GLM Flash has 4,000 tokens. DeepSeek Flash, GLM 5.3 and DeepSeek V4 Pro 0813 each have 8,192. |
 | `reasoning_max_tokens` | string | (unset) | Optional OpenRouter budget replacing both effort and enabled. Controls are mutually exclusive; provider support determines enforcement. A successful request does not prove a hard token ceiling. Any scheduled off/budget conflict fails preflight. Production keeps this unset. |
 | `allowed_bots` | string | (unset) | Allowlist of bot actors (`*` permits all). Bot authorship is evaluated independently from human actor trust; without this input, bot-authored PRs report `NOT_REVIEWED`. |
 | `job_timeout_minutes` | number | `35` | Wall-clock ceiling for the WHOLE review job — the reviewer wave plus the validator, not one model run. The real bound is serial: `setup + wave_cap + validator_cap`, because lenses run in parallel but the synthesis runs after them. Raised 30 → 35 (EHAC-2833) for the retry-aware guard formula. A job killed by this cap loses the coverage record entirely, so raise it **before** raising `run_timeout_seconds` or `validator_run_timeout_seconds`, never after. |
@@ -196,9 +196,9 @@ The copy is reviewed under the maintainer's own write access, which is the point
 
 ### Reasoning-mode evidence
 
-> **EHAC-3622 (2026-10-17):** MiMo has left the council. GLM 5.3 Flash now carries the one
-> per-model cap, `{"mode":"enabled","max_tokens":4000}`. The notes below record why MiMo ran
-> `enabled` with a 12,000 cap. The mechanism they describe is the same one GLM uses now.
+> **EHAC-3622 (2026-10-17):** GLM 5.3 Flash keeps its measured 4,000-token reasoning
+> budget in `enabled` mode. The notes below record why MiMo used the same mode
+> with a 12,000-token budget before it left the council.
 
 MiMo was configured with `enabled` because its catalog exposes reasoning without named-effort
 selection. `thinking: high` records the caller's request; MiMo's effective control is

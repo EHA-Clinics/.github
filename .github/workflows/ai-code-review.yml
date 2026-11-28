@@ -92,12 +92,12 @@ on:
       openrouter_model_reasoning_modes:
         type: string
         # EHAC-3622. GLM Flash keeps its measured 4,000-token reasoning cap.
-        # DeepSeek Flash and GLM 5.3 each reserve at most half the 16,384-token output limit for reasoning.
-        default: '{"openrouter/deepseek/deepseek-v4.1-flash":{"mode":"effort","max_tokens":8192},"openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":{"mode":"effort","max_tokens":8192}}'
+        # DeepSeek Flash, GLM 5.3 and DeepSeek V4 Pro 0813 each budget 8,192 of the 16,384 output tokens.
+        default: '{"openrouter/deepseek/deepseek-v4.1-flash":{"mode":"effort","max_tokens":8192},"openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":{"mode":"effort","max_tokens":8192},"openrouter/deepseek/deepseek-v4-pro-0813":{"mode":"effort","max_tokens":8192}}'
         description: 'Canonical OpenRouter reasoning modes and optional reasoning token limits by model.'
       openrouter_model_max_tokens:
         type: string
-        default: '{"openrouter/deepseek/deepseek-v4.1-flash":16384,"openrouter/z-ai/glm-5.3-flash":16384,"openrouter/z-ai/glm-5.3":16384}'
+        default: '{"openrouter/deepseek/deepseek-v4.1-flash":16384,"openrouter/z-ai/glm-5.3-flash":16384,"openrouter/z-ai/glm-5.3":16384,"openrouter/deepseek/deepseek-v4-pro-0813":16384}'
         description: 'Canonical OpenRouter output caps by model, including reasoning and visible output.'
       skip_repeated_council:
         type: boolean
@@ -105,25 +105,17 @@ on:
         description: 'Reuse a complete council for another plain @ai-review on the same PR revisions and settings.'
       validator_model:
         type: string
-        # AMENDED 2026-09-20 (EHAC-2635): deepseek-v4-pro -> the dated deepseek-v4-pro-0813
-        # snapshot. Same family, different canonical slug (20260813 vs the alias's 20260423), so
-        # it is immune to the V4.1 reroute and is separately admitted by the guardrail. Carries
-        # the explicit `openrouter/` prefix for the same reason the Tests lane does: a dated
-        # variant has no bundled native-provider entry, and a bare `deepseek/...` spec fails with
-        # "No API key found for deepseek".
-        # AMENDED 2026-10-16 (EHAC-2844, owner ruling 1): the validator moves to
-        # deepseek-v4.1-flash (probed 200), and v4-pro-0813 becomes its one failover below.
-        default: 'openrouter/deepseek/deepseek-v4.1-flash'
+        # D-510: GLM 5.3 synthesizes the findings. Each lens starts on a different model
+        # from synthesis, preserving EHAC-3622 independence.
+        default: 'openrouter/z-ai/glm-5.3'
         description: 'Model that reconciles and validates lens findings before posting.'
       advisor_model:
         type: string
-        # EHAC-4082 (2026-11-04): GLM 5.3 replaces DeepSeek V4 Pro 0813 as the independent
-        # audit. It is distinct from both GLM 5.3 Flash (Design) and the DeepSeek V4.1 Flash
-        # validator. The audit keeps its existing validator-review budget and one pinned
-        # failover to DeepSeek V4.1 Flash; no role timeout or retry policy changes.
-        # Actual advisor-role proof: run 41812032952, success in 14 turns / 81.1 seconds.
-        # Its reviewer quorum failed; do not call that run a successful council.
-        default: 'openrouter/z-ai/glm-5.3'
+        # D-510: DeepSeek V4 Pro 0813 audits the findings independently of the four lenses
+        # and the synthesizer. EHAC-2635: use the dated August snapshot with the explicit
+        # openrouter/ prefix. The retired floating alias resolves to the April build.
+        # The audit keeps its validator-review budget and DeepSeek V4.1 Flash failover.
+        default: 'openrouter/deepseek/deepseek-v4-pro-0813'
         description: 'Model for the independent audit (advisor) lens that runs beside the reviewer lenses. Empty reuses validator_model; off, none, false or disabled skip the audit.'
       validator_review_failover_model:
         type: string
@@ -131,7 +123,7 @@ on:
         # pinned model, when its first attempt ends invalid_output (provider_unavailable keeps
         # its existing next-distinct-model failover; timeout, stall and max_turns stay
         # non-retryable on that lane). elek's own default is empty (no failover); the org default
-        # is set here. It must differ from validator_model, or the failover would re-ask the
+        # is set here. It must differ from the active audit model, or it would re-ask the
         # model that just failed. The pre-run cost estimate prices the extra attempt.
         #
         # GUARD CONSEQUENCE. A pinned failover switches elek's serial-budget guard to the
@@ -177,12 +169,10 @@ on:
         # (true of the review job). It is outside the serial guard (still 3637 s <= 3900 s for
         # eha_care) because it only spends what the live clock provably leaves. The max_cost_usd
         # estimate prices it at this model's rates whenever it can run.
-        # EHAC-4082 (2026-11-04): the synthesis failover moves from DeepSeek V4 Pro 0813 to
-        # GLM 5.3, also used by the independent audit. The primary validator remains DeepSeek
-        # V4.1 Flash. elek refuses an identical validator/failover pair at preflight.
-        # CALLER RULE: a caller overriding validator_model to GLM 5.3 must also choose a
-        # different validator_failover_model (or disable it) before re-pinning.
-        default: 'openrouter/z-ai/glm-5.3'
+        # D-510: DeepSeek V4.1 Flash is distinct from the GLM 5.3 synthesizer.
+        # A caller setting validator_model to DeepSeek V4.1 Flash must choose a different
+        # validator_failover_model or disable synthesis failover before re-pinning.
+        default: 'openrouter/deepseek/deepseek-v4.1-flash'
         description: 'Model the FINAL synthesis fails over to once, on the same lens reports, when its first attempt ends stall, invalid_output or max_turns. Empty disables it. Must differ from validator_model (last two path segments). Runs only within the live job clock; needs job_timeout_minutes.'
       validator_run_timeout_seconds:
         type: string
@@ -240,7 +230,9 @@ on:
       cost_rates:
         type: string
         # Estimated from the highest observed prices among public routes within the default ceiling.
-        default: 'openrouter/deepseek/deepseek-v4.1-flash=0.45:1.80,openrouter/z-ai/glm-5.3-flash=0.225:0.75,openrouter/z-ai/glm-5.3=1.40:4.40'
+        # For V4 Pro 0813 (2026-11-28), the independent maxima were 1.32 prompt and
+        # 4.30 completion. https://openrouter.ai/api/v1/models/deepseek/deepseek-v4-pro-0813/endpoints
+        default: 'openrouter/deepseek/deepseek-v4.1-flash=0.45:1.80,openrouter/z-ai/glm-5.3-flash=0.225:0.75,openrouter/z-ai/glm-5.3=1.40:4.40,openrouter/deepseek/deepseek-v4-pro-0813=1.32:4.30'
         description: 'Per-model cost rates as model=inputPerMillion:outputPerMillion, comma-separated.'
       mode:
         type: string
