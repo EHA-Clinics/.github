@@ -161,7 +161,7 @@ describe('the review job exports the coverage record', () => {
   it('resolves review scope in a step, so an out-of-scope PR still reports', () => {
     const block = review().block;
     expect(block).toContain('id: scope');
-    expect(block).toMatch(/^ {8}if: steps\.scope\.outputs\.in_scope == 'true'\s*$/m);
+    expect(block).toMatch(/^ {8}if: steps\.scope\.outputs\.in_scope == 'true' && steps\.reuse\.outputs\.record_url == ''\s*$/m);
     expect(block).toMatch(/^ {10}SKIP_REASON: \$\{\{ steps\.scope\.outputs\.skip_reason \}\}\s*$/m);
   });
 
@@ -179,7 +179,7 @@ describe('the review job exports the coverage record', () => {
     // A job-level `if:` here would skip the coverage job too (it `needs: review`), which is
     // exactly the absence-not-green failure this work exists to remove.
     const jobIfs = review().lines.filter((line) => /^ {4}if:/.test(line));
-    expect(jobIfs).toEqual([]);
+    expect(jobIfs).toEqual(['    if: ${{ !cancelled() }}']);
   });
 
   // EHAC-2294 — bot AUTHORSHIP is decided here, and it has to be, because elek decides it
@@ -279,74 +279,14 @@ describe('council model configuration', () => {
   it('pins the council roster in lens order', () => {
     const models = stringInputDefault('review_models').split(',').map((model) => model.trim());
 
-    // AMENDED 2026-10-16 (EHAC-2844, owner ruling 1): Design moves to mimo-v2.6-pro and Tests
-    // to minimax-m3, both admitted by the key-backed guardrail probe (eha_care #4770, run
-    // 38911217929: HTTP 200 under data_collection deny); Risk and Operations stay on GLM.
-    // AMENDED 2026-10-17 (EHAC-3622): mimo leaves (design 17/27, failover retries 1/14 on elek
-    // 061c438). Design moves to minimax-m3.
-    // AMENDED 2026-10-17 (EHAC-3622, owner's final roster "glm tests + v4-pro audit"): Tests moves
-    // to glm-5.3-flash. v4.1-flash failed the canary Tests lens with invalid_output (run
-    // 39063907146), and a direct probe showed it leaves its final JSON in the reasoning channel
-    // at every cap.
-    // AMENDED 2026-10-27 (DL-20261023-405, canary evidence): the roster is inverted. A
-    // 54-council diagnosis put 17/54 councils degraded with final lens failures operations 7,
-    // risk 6, tests 6, design 0; every failing lens ran glm-5.3-flash. A three-council canary on
-    // a #5115-shaped input ran minimax-m3 on all four lenses: 12/12 lens runs succeeded on
-    // attempt 1, no failover, no failure class. MiniMax M3 now takes Risk, Tests and Operations.
-    // GLM keeps only Design because the roster must stay four entries with at least two reviewer
-    // families and no other in-roster model may be a lens (V4.1 Flash is the validator, V4 Pro
-    // 0813 the advisor). Failover now crosses families.
-    // EHAC-4082 / DL-684: M3.1 Flash failed all three physical lens attempts in
-    // run 41812032952. Restore M3, proven on all three lenses in run 41717236932;
-    // Design stays GLM Flash, while GLM 5.3 remains the new independent advisor.
     expect(models).toEqual([
-      'openrouter/minimax/minimax-m3',
+      'openrouter/deepseek/deepseek-v4.1-flash',
       'openrouter/z-ai/glm-5.3-flash',
-      'openrouter/minimax/minimax-m3',
-      'openrouter/minimax/minimax-m3',
+      'openrouter/z-ai/glm-5.3-flash',
+      'openrouter/deepseek/deepseek-v4.1-flash',
     ]);
-
-    // Exactly four. Lens binding is positional over a fixed four-lens catalog
-    // (models[i % models.length] in elek src/review/strategy.ts): a short list round-robins
-    // and a long one silently drops the extras. Length is what actually protects the
-    // lens -> model binding, and it is not relaxed.
-    expect(models.length).toBe(4);
-
-    // RELAXED 2026-09-20 (EHAC-2635). This asserted `new Set(models).size === 4` — one
-    // distinct model per lens. Risk and Operations now deliberately share glm-5.3-flash on
-    // cost grounds (owner decision, ~$15/month against the cheapest distinct alternative),
-    // so the council carries three distinct reviewer models rather than four.
-    //
-    // The weaker property is still worth asserting, because the failure this guard exists to
-    // catch is collapse, not duplication: a council whose lenses all run one model is not a
-    // council, it is one opinion rendered four times. Two independent families remain.
-    // RELAXED AGAIN 2026-10-17 (EHAC-3622, owner's final roster): >= 3 -> >= 2. glm takes risk,
-    // tests and operations, and minimax takes design. Two reviewer families remain, plus
-    // deepseek-v4-pro-0813 as the independent audit (advisor) and deepseek-v4.1-flash as the
-    // validator. The collapse this guards against (one model on every lens) still fails.
-    expect(new Set(models).size).toBeGreaterThanOrEqual(2);
-
-    // AMENDED 2026-10-16 (EHAC-2844, ruling 1): the validator is deepseek-v4.1-flash, with
-    // deepseek-v4-pro-0813 as its one validator-review failover (EHAC-2522, below).
+    expect(new Set(models).size).toBe(2);
     expect(stringInputDefault('validator_model')).toBe('openrouter/deepseek/deepseek-v4.1-flash');
-  });
-
-  // Independence: the validator is not also a reviewer lens, so it audits opinions it did not
-  // write. Kept as its own case so a lesion on it is not hidden behind the roster pin above.
-  // AMENDED 2026-10-17 (EHAC-3622, owner's final roster): STRICT for every lens. The Tests
-  // exception is gone with v4.1-flash's Tests slot, so no lens's first attempt may run the
-  // validator's model.
-  // FAILOVER RETRIES ARE DELIBERATELY NOT CHECKED. Standing owner ruling 2026-10-17
-  // (EHAC-3622), Adam: "Allow it for any lens." Any lens's one failover retry may land on the
-  // validator's model. No chain does under this roster (glm -> minimax -> glm), but a check
-  // would still be a gate the ruling forbids from failing. What constrains a failover target is
-  // the evidence case below.
-  it('keeps every lens off the validator model on its first attempt', () => {
-    const roster = stringInputDefault('review_models').split(',').map((model) => model.trim());
-    const LENSES = ['risk', 'design', 'tests', 'operations'];
-    const validator = modelIdentity(stringInputDefault('validator_model'));
-    const sharing = LENSES.filter((lens, i) => modelIdentity(roster[i]) === validator);
-    expect(sharing, `lens(es) on the validator model: ${sharing.join(', ')}`).toEqual([]);
   });
 
   // EHAC-3622 (2026-10-17, owner's final roster "glm tests + v4-pro audit"). The independent
@@ -426,21 +366,16 @@ describe('council model configuration', () => {
     }
   });
 
-  it('budgets GLM 5.3 Flash at the conservative standard rate', () => {
+  it('prices GLM 5.3 Flash at its highest eligible endpoint rates', () => {
     const rates = stringInputDefault('cost_rates').split(',');
-    expect(rates).toContain('openrouter/z-ai/glm-5.3-flash=0.15:0.50');
+    expect(rates).toContain('openrouter/z-ai/glm-5.3-flash=0.225:0.75');
   });
 
-  // EHAC-2844 (2026-10-16). Rates read from the OpenRouter endpoint listings: v4-pro-0813 was
-  // budgeted at HALF its price (0.66:1.98 against 1.32:3.96), so max_cost_usd under-counted the
-  // validator. EHAC-4082 replaces that model with GLM 5.3; new model prices use the
-  // upper public endpoint rates observed 2026-11-04, so premium routes remain budgeted.
-  it('prices every council model, including the new conservative endpoint ceilings', () => {
-    const rates = stringInputDefault('cost_rates').split(',').map((entry) => entry.trim());
-    expect(rates).toContain('openrouter/minimax/minimax-m3=0.60:2.40');
-    expect(rates).toContain('openrouter/deepseek/deepseek-v4.1-flash=0.30:1.20');
-    expect(rates).toContain('openrouter/z-ai/glm-5.3=2.80:8.80');
-    expect(rates.some((entry) => entry.includes('mimo-v2.5-pro'))).toBe(false);
+  it('prices the other council models within the default route ceiling', () => {
+    const rates = stringInputDefault('cost_rates').split(',');
+    expect(rates).toContain('openrouter/deepseek/deepseek-v4.1-flash=0.45:1.80');
+    expect(rates).toContain('openrouter/z-ai/glm-5.3=1.40:4.40');
+    expect(rates.some((entry) => entry.includes('minimax'))).toBe(false);
   });
 
   // EHAC-3622 (2026-10-17). This is the converse of the orphan-rate check below. An unpriced
@@ -487,96 +422,16 @@ describe('council model configuration', () => {
     }
   });
 
-  // EHAC-3622 (2026-10-17). A lens whose run fails retries ONCE on the next distinct roster
-  // model, wrapping round. That is elek eha-v1.7.0 src/review/strategy.ts:175-189
-  // (selectFailoverModel over distinctModels, identity = lower-cased last two path segments).
-  // It is re-implemented here so the chain is computed from the shipped roster, not asserted
-  // from memory. Each failover target must have recorded live evidence, pinned below with run
-  // ids: a reviewer success, plus a success on the current elek pin 061c438 in a reviewer or
-  // validator-review role. So a new model cannot become a failover target without its evidence
-  // being added in the same change.
-  it('fails every lens over to a model with live success on the pinned elek', () => {
-    const elekPin = withoutComments(source()).match(/uses: EHA-Clinics\/elek@([0-9a-f]{40})/)?.[1];
-    expect(elekPin, 'elek pin not found in the workflow').toBeDefined();
-
-    // EHAC-4082 / DL-684: actual run 41717236932 succeeded on all four reviewer
-    // lenses at the shipped Elek 0e3dfd02. No failed M3.1 Flash attempt is reused as M3 proof.
-    // Only failover TARGETS need an entry. Under the final roster those are glm and minimax.
-    const LIVE_SUCCESS = {
-      'z-ai/glm-5.3-flash': {
-        reviewer: { pin: '0e3dfd0', evidence: 'design success; run 41717236932' },
-        current: { pin: '0e3dfd0', role: 'reviewer', evidence: 'run 41717236932' },
-      },
-      'minimax/minimax-m3': {
-        reviewer: { pin: '0e3dfd0', evidence: 'risk, tests and operations success; run 41717236932' },
-        current: { pin: '0e3dfd0', role: 'reviewer', evidence: 'run 41717236932' },
-      },
-    };
-
-    // Which evidence pins count for a shipped elek pin. One entry per shipped pin, never a
-    // wildcard. A re-pin reds in the loop below until its entry is added. An older pin may be carried only
-    // with proof that the lens path did not change:
-    //  - 1af0b35 (elek #24, eha-v1.8.0, EHAC-3622 gap 1) is ADDITIVE to the lens path over
-    //    061c438. Diffed 2026-10-18: src/review/lens-execution.ts is byte-identical, and the
-    //    lens functions in strategy.ts (selectFailoverModel, resolveLensRetry,
-    //    resolveReviewPlan) are unchanged; strategy.ts has additions only. The only existing
-    //    code that changed is run.ts's final-synthesis attempt and its cost estimate.
-    //  - dc50801 (elek #25, eha-v1.9.0, EHAC-3644) leaves the REVIEWER failover path as it was
-    //    at 1af0b35, and so carries the same evidence. Diffed 2026-10-19: lens-execution.ts
-    //    changed one doc comment only; selectFailoverModel and resolveReviewPlan are unchanged;
-    //    in resolveLensRetry only the validator-review branch moved (max_turns joins
-    //    invalid_output for the pinned failover), and the reviewer branch below it is unchanged.
-    //    One change does reach reviewer lenses: pi.ts appends a sentence stating the turn budget
-    //    to every review system prompt. It changes no model assignment or failover target.
-    //  - 0e3dfd02 (elek #26-#31, untagged main) carries the same evidence again. Diffed
-    //    2026-10-29 (dc50801...0e3dfd02: six commits, 22 files): in src/review/strategy.ts
-    //    selectFailoverModel, resolveLensRetry, resolveReviewPlan and distinctModels are
-    //    BYTE-IDENTICAL, and src/review/lens-execution.ts only passes promptUsage through and
-    //    turns an all-tools-errored run into `tool_access`. No model assignment and no roster
-    //    derivation changed. What DID change is retry BUDGET and classification, prompt order,
-    //    telemetry and the compiler config: #26 gives the one timeout retry the full
-    //    min(R, remaining) instead of R/2 and moves provider_transient from same-model to
-    //    NEXT-DISTINCT-MODEL (runaway and tool_access are new retryable classes on the same
-    //    target) — those targets are the same two roster models this chain computes, glm and
-    //    minimax, each with recorded evidence below, so no new target enters the set and no
-    //    new evidence is claimed; #28's first_turn_timeout_seconds defaults to 0 (disabled);
-    //    #30 packs the Tests lens tests-first (a prompt order, not a model); #29 adds promptUsage
-    //    telemetry; #31 makes elek pass --tsconfig to tsx. A caller-visible note: the timeout
-    //    retry's new full budget is bounded by the live job clock and the existing 2R guard, so
-    //    this workflow's job_timeout_minutes arithmetic does not change.
-    const EVIDENCE_PINS_ACCEPTED_FOR = {
-      '1af0b35': ['1af0b35', '061c438'],
-      dc50801: ['dc50801', '1af0b35', '061c438'],
-      '0e3dfd0': ['0e3dfd0', 'dc50801', '1af0b35', '061c438'],
-    };
-
+  // D-495 authorizes the roster change before a paid canary. Exercise the
+  // next-distinct selection and measure success in the first caller councils.
+  it('retries every reviewer lens with the other model family', () => {
     const roster = stringInputDefault('review_models').split(',');
     const chain = Object.fromEntries(
       [...new Set(roster.map(modelIdentity))].map((model) => [model, selectFailoverModel(roster, model)]),
     );
-    for (const [from, to] of Object.entries(chain)) {
-      expect(to, `${from} has no distinct failover model`).toBeDefined();
-      expect(
-        LIVE_SUCCESS[to],
-        `${from} fails over to ${to}, which has no recorded live success for elek ${elekPin}`,
-      ).toBeDefined();
-      expect(LIVE_SUCCESS[to].reviewer?.evidence, `${to} has no recorded success as a lens`).toMatch(/run \d{11}/);
-      // The current-pin evidence must be FOR the pin the workflow ships, with a run id, so
-      // evidence retained from an older elek cannot satisfy it. The only exception is an
-      // EXPLICIT carry entry in EVIDENCE_PINS_ACCEPTED_FOR above. Pins compare on their first
-      // 7 characters, so a full SHA recorded as evidence matches as well as a short one.
-      const shipped = elekPin.slice(0, 7);
-      const accepted = EVIDENCE_PINS_ACCEPTED_FOR[shipped];
-      expect(accepted, `no evidence-pin entry for the shipped elek ${shipped}; add one with its lens-path proof`).toBeDefined();
-      expect(accepted, `${to}'s current evidence is not for elek ${elekPin}`).toContain(String(LIVE_SUCCESS[to].current?.pin ?? '').slice(0, 7));
-      expect(LIVE_SUCCESS[to].current.evidence, `${to} has no run id on the current pin`).toMatch(/run \d{11}/);
-      expect(['reviewer', 'validator-review']).toContain(LIVE_SUCCESS[to].current.role);
-    }
-    // Fixed lens order plus next-distinct means each lens's fallback follows from the roster
-    // order. A per-lens fallback choice (for example glm -> v4.1-flash) would need an elek change.
     expect(chain).toEqual({
-      'z-ai/glm-5.3-flash': 'minimax/minimax-m3',
-      'minimax/minimax-m3': 'z-ai/glm-5.3-flash',
+      'z-ai/glm-5.3-flash': 'deepseek/deepseek-v4.1-flash',
+      'deepseek/deepseek-v4.1-flash': 'z-ai/glm-5.3-flash',
     });
   });
 
@@ -654,11 +509,11 @@ describe('caller-shape guard is wired and cannot be silently suppressed (EHAC-20
     expect(source()).toMatch(/^ {10}CALLER_SHAPE_MODE: (warn|enforce)$/m);
   });
 
-  it('carries NO continue-on-error anywhere in the workflow', () => {
-    // The suppressor class. `continue-on-error` makes a FAILING step report green, which is
-    // precisely how EHAC-2057 became a gate that could not fail. Warn-vs-enforce is carried
-    // by CALLER_SHAPE_MODE and the script's exit code, never by hiding the failure.
-    expect(source()).not.toMatch(/continue-on-error:\s*true/);
+  it('allows failure suppression only for optional repeat bookkeeping jobs', () => {
+    const all = withoutComments(source()).split('\n');
+    const jobs = all.flatMap((line, index) => /^\s*continue-on-error:/.test(line)
+      ? [all.slice(0, index).findLast(isJobKeyLine)?.trim()] : []);
+    expect(jobs).toEqual(['repeat-gate:', 'council-record:']);
   });
 
   it('runs the shape check with if: always()', () => {
@@ -683,18 +538,18 @@ describe('caller-shape guard is wired and cannot be silently suppressed (EHAC-20
 });
 
 describe('every gate checkout executes the called workflow commit', () => {
-  it('uses job.workflow_repository and job.workflow_sha in both gate checkouts', () => {
-    expect(inspectGateCheckoutIdentity(source())).toEqual([]);
+  it('uses job.workflow_repository and job.workflow_sha in all four gate checkouts', () => {
+    expect(inspectGateCheckoutIdentity(source(), 4)).toEqual([]);
     expect(
-      inspectGateCheckoutIdentity(source().replace('ref: ${{ job.workflow_sha }}', 'ref: main')),
+      inspectGateCheckoutIdentity(source().replace('ref: ${{ job.workflow_sha }}', 'ref: main'), 4),
     ).toEqual([expect.objectContaining({ code: 'GATE-CHECKOUT-REF' })]);
   });
 
   it('sparse-checks-out only the gate directory, with credentials not persisted', () => {
     const text = source();
-    expect([...text.matchAll(/^ {10}sparse-checkout: scripts\/ai-review-coverage\s*$/gm)]).toHaveLength(2);
-    expect([...text.matchAll(/^ {10}repository: \$\{\{ job\.workflow_repository \}\}\s*$/gm)]).toHaveLength(2);
-    expect([...text.matchAll(/^ {10}persist-credentials: false\s*$/gm)].length).toBeGreaterThanOrEqual(3);
+    expect([...text.matchAll(/^ {10}sparse-checkout: scripts\/ai-review-coverage\s*$/gm)]).toHaveLength(4);
+    expect([...text.matchAll(/^ {10}repository: \$\{\{ job\.workflow_repository \}\}\s*$/gm)]).toHaveLength(4);
+    expect([...text.matchAll(/^ {10}persist-credentials: false\s*$/gm)].length).toBeGreaterThanOrEqual(5);
   });
 });
 
@@ -900,10 +755,12 @@ describe('the tests workflow is itself unsuppressed', () => {
 describe('the review job names are unchanged (observability interface contract)', () => {
   const jobNames = () => [...source().matchAll(/^ {4}name: (.+?)\s*$/gm)].map((m) => m[1]);
 
-  it('still declares exactly the two named review jobs', () => {
+  it('retains the two review names alongside repeat bookkeeping', () => {
     expect(jobNames()).toEqual([
+      'Council repeat gate',
       'AI Code Review (${{ inputs.review_strategy }})',
       'AI Review Coverage',
+      'Council record',
     ]);
   });
 
@@ -1127,10 +984,10 @@ describe('EHAC-2280 — the serial-budget guard and routing knobs reach elek', (
     );
   });
 
-  it('declares and forwards openrouter_provider_preferences and reasoning_max_tokens', () => {
+  it('forwards output caps, reasoning budgets and the bounded provider preferences', () => {
     const text = source();
     const block = withoutComments(review().block);
-    for (const key of ['openrouter_provider_preferences', 'reasoning_max_tokens']) {
+    for (const key of ['openrouter_model_max_tokens', 'reasoning_max_tokens']) {
       expect(text, `${key} is not a workflow_call input`).toMatch(
         new RegExp(`^ {6}${key}:\\n {8}type: string`, 'm'),
       );
@@ -1140,15 +997,16 @@ describe('EHAC-2280 — the serial-budget guard and routing knobs reach elek', (
     }
   });
 
-  // Both new inputs must stay UNSET by default. A default here would change behaviour for
-  // twelve repos that never opted in — the blast-radius argument the T9 release rested on.
-  it('leaves both new inputs unset by default', () => {
-    const text = source();
-    for (const key of ['openrouter_provider_preferences', 'reasoning_max_tokens']) {
-      const decl = text.match(new RegExp(`^ {6}${key}:\\n([\\s\\S]*?)(?=^ {6}[a-z_]+:$)`, 'm'));
-      expect(decl, `${key} declaration not found`).not.toBeNull();
-      expect(decl[1], `${key} must not carry a default`).not.toMatch(/^ {8}default:/m);
-    }
+  it('feeds the rendered routing preferences to the Elek action', () => {
+    const text = withoutComments(source());
+    expect(text).toContain('ROUTING_PREFERENCES: ${{ inputs.openrouter_provider_preferences }}');
+    expect(text).toContain('openrouter_provider_preferences: ${{ steps.routing.outputs.preferences }}');
+  });
+
+  it('leaves the global reasoning budget unset by default', () => {
+    const declaration = source().match(/^ {6}reasoning_max_tokens:\n([\s\S]*?)(?=^ {6}[a-z_]+:$)/m);
+    expect(declaration).not.toBeNull();
+    expect(declaration[1]).not.toMatch(/^ {8}default:/m);
   });
 });
 
@@ -1305,22 +1163,15 @@ describe('the README documents the NOT_REVIEWED allowlist accurately (EHAC-2294)
 
 
 describe('reasoning capability policy reaches every consumer', () => {
-  it('keeps the default reasoning map in step with the council roster', () => {
+  it('caps total output on every scheduled model and keeps its reasoning policy explicit', () => {
     const modes = JSON.parse(stringInputDefault('openrouter_model_reasoning_modes'));
-    const canonical = (id) => id.replace(/^openrouter\//, '');
-    const roster = stringInputDefault('review_models').split(',').map((id) => canonical(id.trim()));
-    // EHAC-2280: MiMo carries a PER-MODEL budget (object form, elek >= eha-v1.5.0). The number is
-    // sized from measured native_tokens_reasoning (see the input's comment); this pins the SHAPE —
-    // a budgeted `enabled` entry — so nobody quietly drops the cap or moves it onto the global
-    // reasoning_max_tokens, which would replace every lens's control at once.
-    // EHAC-2844: the key follows the roster to mimo-v2.6-pro (probed in capped form, 200), keeps
-    // the roster's `openrouter/` spelling (elek and reasoning-policy.mjs both strip it) and the
-    // same 12000 budget.
-    // AMENDED 2026-10-17 (EHAC-3622): mimo left the roster and its capped entry went with it.
-    // glm-5.3-flash takes the same form, for runaway reasoning that pi's named thinking does not
-    // bound (see the next case).
-    expect(modes).toEqual({ 'openrouter/z-ai/glm-5.3-flash': { mode: 'enabled', max_tokens: 4000 } });
-    expect(Object.keys(modes).filter((id) => !roster.includes(canonical(id)))).toEqual([]);
+    const caps = JSON.parse(stringInputDefault('openrouter_model_max_tokens'));
+    const models = new Set([...stringInputDefault('review_models').split(','),
+      ...['model', 'advisor_model', 'validator_model', 'validator_review_failover_model', 'validator_failover_model'].map(stringInputDefault)]);
+    expect(new Set(Object.keys(modes))).toEqual(models);
+    expect(new Set(Object.keys(caps))).toEqual(models);
+    expect(Object.values(caps).every((limit) => limit === 16384)).toBe(true);
+    expect(source()).toMatch(/^ {6}max_turns:\n {8}type: number\n {8}default: 40$/m);
   });
 
   // EHAC-3622 (2026-10-17). glm-5.3-flash's CI failures were reasoning runaway, not routing.

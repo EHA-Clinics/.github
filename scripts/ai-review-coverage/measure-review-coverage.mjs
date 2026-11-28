@@ -25,6 +25,7 @@
  *     node measure-review-coverage.mjs --diff-file fixtures/pr-3515.diff
  */
 
+import { repeatLink, reusedCouncilRecord } from './council-repeat-gate.mjs';
 import { readReasoningModes, sanitizeReasoning, reasoningProblems, formatReasoning } from './reasoning-policy.mjs';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
@@ -998,6 +999,12 @@ async function main(argv, env) {
   // silently swallowed the JSON when the CI proof step ran the fixture (caught by
   // `Coverage Gate Tests` on PR #5). Offline mode prints to stdout and writes NO job output.
   const offline = Boolean(diffFile);
+  const repeated = !offline && env.GITHUB_EVENT_NAME === 'issue_comment' &&
+    env.GITHUB_REPOSITORY && env.PR_NUMBER && repeatLink(env.REPEAT_RECORD_URL, env.GITHUB_REPOSITORY, env.PR_NUMBER);
+  if (repeated && env.GITHUB_OUTPUT) {
+    appendFileSync(env.GITHUB_OUTPUT, `coverage_json=${JSON.stringify(reusedCouncilRecord(repeated))}\n`);
+    return;
+  }
   let diffText;
   let context = {};
 

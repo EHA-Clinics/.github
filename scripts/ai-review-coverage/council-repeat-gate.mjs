@@ -1,0 +1,352 @@
+#!/usr/bin/env node
+// Ported from eha_care scripts/ci/council-repeat-gate.mjs (EHAC-2844).
+// Preserve the sticky record and latest-tracking-run checks. Bind the shared
+// record to an exact base commit and workflow configuration as well as the head.
+import { createHash } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const SHA40 = /^[0-9a-f]{40}$/;
+// A git branch name as it can appear in the marker: no spaces and nothing that can end an HTML
+// comment, so the template stays one exact line.
+const BASE_REF = /^[A-Za-z0-9._/-]{1,200}$/;
+const RUN_ID = /^[1-9][0-9]{0,19}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+export const RECORD_AUTHOR = 'github-actions[bot]';
+// The coverage artifact expires 90 days after its run; after that Review Evidence cannot use the
+// council, so a record older than this never skips.
+export const RECORD_MAX_AGE_MS = 80 * 24 * 60 * 60 * 1000;
+// Periodically run a fresh review on unchanged PRs that get many repeat requests.
+export const MAX_SKIPS_PER_RECORD = 40;
+export const COMMENTS_PER_PAGE = 100;
+export const COMMENT_PAGES_MAX = 10;
+const ELEK_SIGNATURE = '<!-- elek-bot';
+const ELEK_LANE = '<!-- elek-bot:lane:';
+const ELEK_SUPERSEDED = '<!-- elek-bot:superseded -->';
+// Distinct namespace so older caller-local gates cannot read or clear this record.
+const MARKER_PREFIX = '<!-- ai-review-shared-council-record:v1';
+// The record deliberately omits the trigger phrase.
+export const CLEARED_BODY = [
+  '**Council record:** no satisfied council is recorded for the current head of this pull request.',
+  `${MARKER_PREFIX} cleared -->`,
+].join('\n');
+
+/** Where the reviewed head and diff source live in a coverage record (EHA-Clinics/.github e09be9b). */
+export const RECORD_FIELDS = Object.freeze({ reviewedHead: 'reviewed_head_sha', diffSource: 'diff_source' });
+
+export function recordBody({ head, base, baseSha, policy, run }) {
+  return [
+    `**Council record:** a complete council reviewed head \`${head.slice(0, 7)}\`. A repeat request for the same revisions and settings can reuse this review.`,
+    `${MARKER_PREFIX} head=${head} base=${base} base_sha=${baseSha} policy=${policy} run=${run} verdict=COMPLETE -->`,
+  ].join('\n');
+}
+
+export function parseRecordBody(body) {
+  if (typeof body !== 'string') return null;
+  if (body === CLEARED_BODY) return { kind: 'cleared' };
+  const m = /^<!-- ai-review-shared-council-record:v1 head=([0-9a-f]{40}) base=(\S+) base_sha=([0-9a-f]{40}) policy=([0-9a-f]{64}) run=([0-9]+) verdict=COMPLETE -->$/m.exec(body);
+  if (!m || !BASE_REF.test(m[2]) || !RUN_ID.test(m[5])) return null;
+  const fields = { head: m[1], base: m[2], baseSha: m[3], policy: m[4], run: m[5] };
+  return body === recordBody(fields) ? { kind: 'published', ...fields } : null;
+}
+
+export function policyFingerprint(workflowSha, rawInputs) {
+  if (!SHA40.test(String(workflowSha ?? ''))) throw new Error('expected a pinned workflow SHA');
+  const inputs = JSON.parse(rawInputs);
+  if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) throw new Error('invalid workflow inputs');
+  const fields = Object.keys(inputs).sort().map((key) => [key, inputs[key]]);
+  return createHash('sha256').update(JSON.stringify([workflowSha, fields])).digest('hex');
+}
+
+/** @param {any} c */
+const isBot = (c) => c?.user?.login === RECORD_AUTHOR && c?.user?.type === 'Bot';
+
+/**
+ * A record comment: the workflow bot's exact template, never inside an elek comment.
+ * @param {any} c
+ */
+export function recordOf(c) {
+  if (!isBot(c) || typeof c.body !== 'string' || c.body.includes(ELEK_SIGNATURE)) return null;
+  return parseRecordBody(c.body);
+}
+
+/**
+ * Whether this run publishes a council record or clears it. Publish only for a successful review
+ * job whose coverage record is a healthy COMPLETE issue_comment council, reviewed on the measured
+ * head (remote or head diff source) against the pull request's current base.
+ */
+export function decideCouncilRecord({ reviewResult, record, pr, policy, runId, plainRequest }) {
+  const prBase = pr?.base?.ref;
+  const clear = (/** @type {string} */ reason) => ({ action: /** @type {const} */ ('clear'), reason });
+  if (reviewResult !== 'success') return clear(`the council job result is ${String(reviewResult)}, not success`);
+  if (record === null || typeof record !== 'object' || Array.isArray(record)) return clear('the coverage record is missing or not an object');
+  const r = /** @type {any} */ (record);
+  if (r.schema !== 1) return clear(`the coverage record is schema ${String(r.schema)}, not 1`);
+  if (r.verdict !== 'COMPLETE') return clear(`the coverage verdict is ${String(r.verdict)}, not COMPLETE`);
+  if (!Array.isArray(r.unknown_reasons) || r.unknown_reasons.length !== 0) return clear('the coverage record carries unknown reasons');
+  if (r.strategy?.executed !== 'council') return clear(`the executed strategy is ${String(r.strategy?.executed)}, not council`);
+  if (r.review?.event !== 'issue_comment') return clear(`the record was made by a ${String(r.review?.event)} event, not issue_comment`);
+  if (r.models?.policy?.elek_status !== 'healthy') return clear(`the council status is ${String(r.models?.policy?.elek_status)}, not healthy`);
+  if (r.models?.rollup?.reviewer_lenses_failed !== 0) return clear(`${String(r.models?.rollup?.reviewer_lenses_failed)} reviewer lenses failed`);
+  const refs = r.refs ?? {};
+  const reviewed = refs[RECORD_FIELDS.reviewedHead];
+  const source = refs[RECORD_FIELDS.diffSource];
+  if (!plainRequest) return clear('this was not a plain council request');
+  if (pr?.state !== 'open' || pr.head?.sha !== reviewed) return clear('the current head differs from the reviewed head');
+  const baseSha = pr.base?.sha;
+  if (!SHA40.test(String(baseSha ?? '')) || refs.reviewed_base_sha !== baseSha || refs.base_sha_git !== baseSha) {
+    return clear('the reviewed and measured base must equal the current base commit');
+  }
+  if (!SHA256.test(String(policy ?? ''))) return clear('the workflow policy was not verified');
+  if (typeof reviewed !== 'string' || !SHA40.test(reviewed)) return clear('the record names no 40-hex reviewed head');
+  if (reviewed !== refs.head_sha_git) return clear('the reviewed head is not the measured head');
+  if (source !== 'remote' && source !== 'head') return clear(`the diff source is ${String(source)}, not remote or head`);
+  if (typeof prBase !== 'string' || !BASE_REF.test(prBase) || refs.base_ref !== prBase) {
+    return clear(`the record is for base ${String(refs.base_ref)}, not the current base ${String(prBase)}`);
+  }
+  const run = String(runId ?? '');
+  if (!RUN_ID.test(run)) return clear('the run id is not a number');
+  return { action: 'publish', head: reviewed, base: prBase, baseSha, policy, run };
+}
+
+/**
+ * Whether a council request on this pull request is skipped. Skip only when every binding holds;
+ * everything else runs the council, naming why.
+ * `runId` is this run's id: a re-run of the recorded council's own run keeps that id, and it must
+ * run the council again (skipping it would leave the run's latest attempt with a skipped council
+ * job, which Review Evidence rejects, so the re-run would erase the evidence it repeats).
+ */
+export function decideCouncilRepeat({ event, pr, comments, now, repository, runId, policy, number }) {
+  const run = (/** @type {string} */ reason) => ({ skip: false, reason });
+  if (event !== 'issue_comment') return run(`a ${String(event)} request is never skipped`);
+  if (pr === null || typeof pr !== 'object' || pr.state !== 'open') return run('the pull request is not open');
+  const head = pr.head?.sha;
+  const base = pr.base?.ref;
+  const baseSha = pr.base?.sha;
+  if (typeof head !== 'string' || !SHA40.test(head)) return run('the pull request head is not a 40-hex sha');
+  if (!Array.isArray(comments)) return run('the comments could not be read');
+  const records = comments.flatMap((c) => {
+    const r = recordOf(c);
+    return r === null ? [] : [{ comment: c, record: r }];
+  });
+  if (records.length === 0) {
+    const copies = comments.some((c) => typeof c?.body === 'string' && c.body.includes(MARKER_PREFIX));
+    return run(copies ? 'a council-record marker appears only in comments that are not the workflow bot exact record' : 'no council record');
+  }
+  // #4788 review 8: cleared records are ignored, so the record job heals extras by clearing them.
+  // More than one published record, or a cleared record newer than the published one, runs the
+  // council once; its record job then clears every extra.
+  const published = records.filter((r) => r.record.kind === 'published');
+  if (published.length === 0) return run('the council record is cleared');
+  if (published.length > 1) return run(`${published.length} published council-record comments, not 1`);
+  if (records.at(-1) !== published[0]) return run('a newer council record is cleared');
+  const { comment } = published[0];
+  const record = /** @type {{ kind: 'published', head: string, base: string, run: string }} */ (published[0].record);
+  if (!RUN_ID.test(String(runId ?? ''))) return run('this run has no run id');
+  if (String(runId) === record.run) return run('this run is a re-run of the recorded council, so it runs again');
+  if (record.head !== head) return run(`the record is for head ${record.head.slice(0, 7)}, not the current head ${head.slice(0, 7)}`);
+  if (record.base !== base || record.baseSha !== baseSha) return run('the base revision changed');
+  if (record.policy !== policy) return run('the workflow policy changed');
+  if (!RUN_ID.test(String(comment.id)) || !RUN_ID.test(String(number))) return run('the record has no valid comment link');
+  const at = Date.parse(String(comment.updated_at));
+  if (!Number.isFinite(at)) return run('the record has no readable update time');
+  if (now - at > RECORD_MAX_AGE_MS) return run('the record is older than 80 days');
+  // Every council request since the record (this one included), whoever wrote it, case-insensitive
+  // as the workflow's contains() is. An unreadable time counts, so a doubt runs the council.
+  const requests = comments.filter((c) => {
+    if (c === comment || typeof c?.body !== 'string' || !c.body.toLowerCase().includes('@ai-review')) return false;
+    const t = Date.parse(String(c.created_at));
+    return !Number.isFinite(t) || t > at;
+  }).length;
+  if (requests > MAX_SKIPS_PER_RECORD) return run(`${requests} council requests since the record, over the ${MAX_SKIPS_PER_RECORD} a record may skip`);
+  // #4788 review 10: the record job runs after every council on both events and clears the record
+  // for anything but a healthy COMPLETE issue_comment council, so the record is the source of
+  // truth. One backstop stays, for a record job that failed to clear after a later council (owner
+  // ruling: never skip after a failed council): every live elek tracking comment must link the
+  // recorded run last. It reads only the run link elek writes into its footer, never the header;
+  // with no live elek comment the record alone decides.
+  const live = comments.filter(
+    (c) => isBot(c) && typeof c.body === 'string' && c.body.includes(ELEK_LANE) && !c.body.includes(ELEK_SUPERSEDED),
+  );
+  for (const c of live) {
+    const last = [...c.body.matchAll(/https:\/\/github\.com\/([^\s/]+\/[^\s/]+)\/actions\/runs\/([0-9]+)/g)].at(-1);
+    if (last === undefined || last[1] !== repository) return run('a live elek tracking comment links no run of this repository');
+    if (last[2] !== record.run) return run(`a live elek tracking comment links run ${last[2]}, a later council than the recorded run ${record.run}`);
+  }
+  return { skip: true, reason: 'a complete council is recorded for these revisions and settings',
+    matched: { url: `https://github.com/${repository}/pull/${number}#issuecomment-${comment.id}`, head, baseSha, run: record.run } };
+}
+
+/**
+ * A minimal GitHub REST client over fetch. Every non-2xx answer or unparseable body throws.
+ * @param {{ token: string, apiUrl: string, repository: string, fetchImpl: typeof fetch }} o
+ */
+function client({ token, apiUrl, repository, fetchImpl }) {
+  const headers = { accept: 'application/vnd.github+json', authorization: `Bearer ${token}`, 'x-github-api-version': '2022-11-28' };
+  /** @param {string} path @param {RequestInit} [init] */
+  const call = async (path, init = {}) => {
+    const res = await fetchImpl(`${apiUrl}/repos/${repository}/${path}`, {
+      ...init,
+      headers: { ...headers, ...(init.body ? { 'content-type': 'application/json' } : {}) },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) throw new Error(`${init.method ?? 'GET'} ${path} answered HTTP ${res.status}`);
+    return res.json();
+  };
+  return {
+    pull: (/** @type {number} */ n) => call(`pulls/${n}`),
+    /** All conversation comments, 100 per page; a full last page at the ceiling throws. */
+    async comments(/** @type {number} */ n) {
+      /** @type {any[]} */
+      const all = [];
+      for (let page = 1; page <= COMMENT_PAGES_MAX; page++) {
+        const rows = await call(`issues/${n}/comments?per_page=${COMMENTS_PER_PAGE}&page=${page}`);
+        if (!Array.isArray(rows)) throw new Error(`the comments page ${page} is not a list`);
+        all.push(...rows);
+        if (rows.length < COMMENTS_PER_PAGE) return all;
+      }
+      throw new Error(`the pull request has at least ${COMMENT_PAGES_MAX * COMMENTS_PER_PAGE} comments, the read ceiling`);
+    },
+    create: (/** @type {number} */ n, /** @type {string} */ body) => call(`issues/${n}/comments`, { method: 'POST', body: JSON.stringify({ body }) }),
+    update: (/** @type {number} */ id, /** @type {string} */ body) => call(`issues/comments/${id}`, { method: 'PATCH', body: JSON.stringify({ body }) }),
+  };
+}
+
+function plainCouncilRequest(env) {
+  return env.EVENT_NAME === 'issue_comment' && env.EVENT_ACTION === 'created' &&
+    env.TRIGGER_PHRASE?.toLowerCase() === '@ai-review' && env.COMMENT_BODY?.trim().toLowerCase() === '@ai-review';
+}
+
+function trustedRequest(env) {
+  return !env.EVENT_NAME?.includes('comment') ||
+    ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(env.COMMENT_ASSOCIATION);
+}
+
+function sameRepository(pr, repository) {
+  return pr?.head?.repo?.full_name?.toLowerCase() === repository.toLowerCase();
+}
+
+export const REUSED_COUNCIL_REASON = 'complete_council_reused';
+
+export function repeatLink(value, repository, number) {
+  if (typeof value !== 'string') return null;
+  const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]{0,19})#issuecomment-[1-9][0-9]{0,19}$/.exec(value);
+  if (!match || (repository !== undefined && match[1] !== repository) ||
+      (number !== undefined && match[2] !== String(number))) return null;
+  return value;
+}
+
+export function reusedCouncilRecord(url) {
+  return { schema: 1, verdict: 'NOT_REVIEWED', not_reviewed: { reason: REUSED_COUNCIL_REASON, record_url: url } };
+}
+
+export function isReusedCouncilRecord(record) {
+  return record?.schema === 1 && record.verdict === 'NOT_REVIEWED' &&
+    record.not_reviewed?.reason === REUSED_COUNCIL_REASON && Boolean(repeatLink(record.not_reviewed.record_url));
+}
+
+/**
+ * The `gate` subcommand: never throws; any failure is skip=false.
+ * @param {{ env: Record<string, string | undefined>, fetchImpl?: typeof fetch, now?: () => number }} o
+ */
+export async function runGate({ env, fetchImpl = fetch, now = Date.now }) {
+  /** @type {ReturnType<typeof decideCouncilRepeat>} */
+  let decision;
+  try {
+    const n = Number(env.PR_NUMBER);
+    if (!Number.isSafeInteger(n) || n < 1) throw new Error('PR_NUMBER is not a pull request number');
+    const repository = String(env.REPOSITORY);
+    if (!plainCouncilRequest(env) || !trustedRequest(env)) return { skip: false, reason: 'this request does not qualify for reuse' };
+    const policy = policyFingerprint(env.WORKFLOW_SHA, env.WORKFLOW_INPUTS);
+    const api = client({ token: String(env.GH_TOKEN ?? ''), apiUrl: env.GITHUB_API_URL ?? 'https://api.github.com', repository, fetchImpl });
+    const pr = await api.pull(n);
+    if (!sameRepository(pr, repository)) return { skip: false, reason: 'the PR head is outside this repository' };
+    const comments = await api.comments(n);
+    decision = decideCouncilRepeat({ event: env.EVENT_NAME, pr, comments, now: now(), repository, runId: env.RUN_ID, policy, number: n });
+  } catch (err) {
+    decision = { skip: false, reason: `the repeat check failed, so the council runs (${err instanceof Error ? err.message : String(err)})` };
+  }
+  return decision;
+}
+
+/**
+ * The `record` subcommand, after every council on both events (#4788 review 10). Exit 1 on a
+ * comment-API error, and on an unreadable record after a successful review (after clearing); the
+ * job is continue-on-error, so neither changes the council run's conclusion (#4788 review 2).
+ * @param {{ env: Record<string, string | undefined>, fetchImpl?: typeof fetch }} o
+ * @returns {Promise<{ code: number, message: string }>}
+ */
+export async function runRecord({ env, fetchImpl = fetch }) {
+  const n = Number(env.PR_NUMBER);
+  if (!Number.isSafeInteger(n) || n < 1) return { code: 1, message: 'PR_NUMBER is not a pull request number' };
+  const repository = String(env.REPOSITORY);
+  if (!trustedRequest(env)) return { code: 0, message: 'this request cannot write a council record' };
+  const api = client({ token: String(env.GH_TOKEN ?? ''), apiUrl: env.GITHUB_API_URL ?? 'https://api.github.com', repository, fetchImpl });
+  /** @type {unknown} */
+  let record = null;
+  let unreadable = false;
+  if (env.REVIEW_RESULT === 'success') {
+    try {
+      record = JSON.parse(env.COVERAGE_JSON);
+    } catch {
+      unreadable = true;
+    }
+  }
+  try {
+    const pr = await api.pull(n);
+    if (!sameRepository(pr, repository)) return { code: 0, message: 'the PR head is outside this repository' };
+    const policy = policyFingerprint(env.WORKFLOW_SHA, env.WORKFLOW_INPUTS);
+    const decision = decideCouncilRecord({ reviewResult: env.REVIEW_RESULT, record, pr, policy, runId: env.RUN_ID,
+      plainRequest: plainCouncilRequest(env) });
+    const comments = await api.comments(n);
+    const mine = comments.filter((c) => recordOf(c) !== null);
+    const newest = mine.at(-1);
+    // #4788 review 8: every older record comment is cleared (PATCH, the permission the sticky
+    // update already uses), so at most the newest is ever published and duplicates self-heal.
+    for (const c of mine.slice(0, -1)) {
+      if (c.body !== CLEARED_BODY) await api.update(c.id, CLEARED_BODY);
+    }
+    if (decision.action === 'publish') {
+      const body = recordBody(decision);
+      if (newest === undefined) await api.create(n, body);
+      else if (newest.body !== body) await api.update(newest.id, body);
+      return { code: 0, message: `published the council record for ${decision.head} (run ${decision.run})` };
+    }
+    if (newest !== undefined && newest.body !== CLEARED_BODY) await api.update(newest.id, CLEARED_BODY);
+    if (unreadable) return { code: 1, message: 'the coverage record of a successful council could not be read; the council record was cleared' };
+    return { code: 0, message: `no council record published: ${decision.reason}` };
+  } catch (err) {
+    return { code: 1, message: `the council record could not be written (${err instanceof Error ? err.message : String(err)})` };
+  }
+}
+
+async function main() {
+  const sub = process.argv[2];
+  const env = process.env;
+  if (sub === 'gate') {
+    const d = await runGate({ env });
+    const line = d.skip
+      ? `Council repeat gate: reusable, ${d.reason}: ${d.matched?.url} (head ${d.matched?.head}, run ${d.matched?.run}). For a fresh council, push a commit, then request the council again (a push alone runs no council).`
+      : `Council repeat gate: the council runs, ${d.reason}.`;
+    if (env.GITHUB_OUTPUT && d.skip && d.matched) {
+      const url = repeatLink(d.matched.url, env.REPOSITORY, env.PR_NUMBER);
+      if (url) appendFileSync(env.GITHUB_OUTPUT, `head=${d.matched.head}\nbase_sha=${d.matched.baseSha}\nrecord_url=${url}\n`);
+    }
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${line}\n`);
+    console.info(`::notice title=Council repeat gate::${line.replace(/[\r\n%]/g, ' ')}`);
+    return 0;
+  }
+  if (sub === 'record') {
+    const r = await runRecord({ env });
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `Council record: ${r.message}\n`);
+    if (r.code === 0) console.info(`::notice title=Council record::${r.message.replace(/[\r\n%]/g, ' ')}`);
+    else console.error(`::error title=Council record::${r.message.replace(/[\r\n%]/g, ' ')}`);
+    return r.code;
+  }
+  console.error('usage: council-repeat-gate.mjs gate|record');
+  return 2;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = await main();
+}

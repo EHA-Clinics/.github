@@ -46,6 +46,7 @@ import { reasoningProblems } from './reasoning-policy.mjs';
 import { appendFileSync } from 'node:fs';
 import { basename } from 'node:path';
 
+import { isReusedCouncilRecord, repeatLink, reusedCouncilRecord } from './council-repeat-gate.mjs';
 import { ELEK_REF_VERIFIED } from './elek-prompt-budget.mjs';
 import {
   NOT_REVIEWED_REASONS,
@@ -547,6 +548,14 @@ export function evaluate({ reviewResult, coverageRaw, env = process.env }) {
   const summary = ['## AI Review Coverage — gate', ''];
   const result = String(reviewResult ?? '').trim();
 
+  const reused = env.GITHUB_REPOSITORY && env.PR_NUMBER && repeatLink(env.REPEAT_RECORD_URL, env.GITHUB_REPOSITORY, env.PR_NUMBER);
+  if (result === 'success' && env.GITHUB_EVENT_NAME === 'issue_comment' && reused &&
+      String(coverageRaw ?? '').trim() === JSON.stringify(reusedCouncilRecord(reused))) {
+    lines.push(`::notice::Reused a complete council on the unchanged PR. ${reused}`);
+    summary.push(`[Complete council record](${reused}) reused for this unchanged PR.`);
+    return { exitCode: 0, verdict: 'REUSED', lines, summary };
+  }
+
   // 1. The review job itself.
   if (result === '') {
     lines.push(
@@ -782,7 +791,7 @@ export function bucketReviewRecords(records) {
     const verdict = typeof record?.verdict === 'string' ? record.verdict.trim() : '';
     if (REAL_REVIEW_VERDICTS.includes(verdict)) {
       real.push(record);
-    } else if (verdict === 'NOT_REVIEWED' && NOT_REVIEWED_REASONS.includes(record?.not_reviewed?.reason)) {
+    } else if (verdict === 'NOT_REVIEWED' && (NOT_REVIEWED_REASONS.includes(record?.not_reviewed?.reason) || isReusedCouncilRecord(record))) {
       // Positively declares WHY no review happened. That declaration is the only thing
       // separating this record from an outage record, so it is required, not assumed.
       declined.push(record);

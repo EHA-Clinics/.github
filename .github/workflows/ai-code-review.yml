@@ -47,7 +47,7 @@ on:
         # `model-ignored-by-guardrail` on every request. Leaving it as the single-strategy default
         # would have left a dead model armed for any non-council run.
         default: 'openrouter/deepseek/deepseek-v4.1-flash'
-        description: 'OpenRouter model id (e.g., openrouter/deepseek/deepseek-v4.1-flash, openrouter/minimax/minimax-m3)'
+        description: 'OpenRouter model id (e.g., openrouter/deepseek/deepseek-v4.1-flash, openrouter/z-ai/glm-5.3-flash)'
       trigger_phrase:
         type: string
         default: '@ai-review'
@@ -77,73 +77,32 @@ on:
         description: 'Requested Pi thinking: off, minimal, low, medium, high, xhigh, max. Enabled-mode models use provider-default reasoning.'
       max_turns:
         type: number
-        # Raised 20 -> 30 on 2026-08-16. At 20 the `tests` lane was flaking against the
-        # ceiling, not against the diff: on the eha-care-infra wave-1 PR it hit
-        # `pi exceeded max turns (20)` on deepseek-v4-flash on BOTH the initial attempt
-        # and the fork's one retry, so elek exited `Required review lanes failed: tests`.
-        # The run after that passed the same lane on a near-identical diff at 18 turns —
-        # two turns of margin, having already failed twice at the ceiling.
-        #
-        # A run that dies at max_turns has paid for all 20 and produced nothing, so the
-        # headroom is close to free: turns are consumed on demand, and a lane that
-        # finishes in 8 is unaffected by the higher cap. Only the runs currently burning
-        # a full budget to fail cost more, and they now stand a chance of succeeding.
-        #
-        # It also gets more necessary as the fleet re-pins. The fork derives the per-file
-        # slice budget from the model's input budget instead of a flat ~4,000 characters,
-        # so a re-pinned repo sends materially MORE code per review — the same pressure
-        # that produced the flake in the first place, applied to 11 repos still to onboard.
-        default: 30
-        description: 'Maximum conversation turns per review'
+        default: 40
+        description: 'Conversation turns allowed in each reviewer, audit and synthesis attempt.'
       review_strategy:
         type: string
         default: 'council'
         description: 'elek review strategy. council = multi-lens review + validator reconciliation.'
       review_models:
         type: string
-        # EHAC-4082 / DL-20261023-684: restore proven MiniMax M3 on Risk, Tests and
-        # Operations after M3.1 Flash failed all three physical lens attempts in canary
-        # 41812032952. M3 succeeded on all three lenses in run 41717236932, on this same
-        # Elek 0e3dfd02. GLM 5.3 Flash remains Design with its existing 4000-token cap.
-        # Exactly four entries and two reviewer families remain; next-distinct failover
-        # crosses M3 <-> GLM Flash. Advisor GLM 5.3 and validator DeepSeek V4.1 stay distinct.
-        default: 'openrouter/minimax/minimax-m3,openrouter/z-ai/glm-5.3-flash,openrouter/minimax/minimax-m3,openrouter/minimax/minimax-m3'
+        # D-495, in lens order: Risk, Design, Tests, Operations. Each family's
+        # next-distinct failover crosses to the other family.
+        default: 'openrouter/deepseek/deepseek-v4.1-flash,openrouter/z-ai/glm-5.3-flash,openrouter/z-ai/glm-5.3-flash,openrouter/deepseek/deepseek-v4.1-flash'
         description: 'Comma-separated OpenRouter model ids for the council lenses (round-robin assigned).'
       openrouter_model_reasoning_modes:
         type: string
-        # EHAC-2280 (2026-09-20): MiMo carries a PER-MODEL reasoning budget. It is the only council
-        # model without named-effort control, so under `enabled` it ran provider-default and
-        # unbounded. Sized from the coverage records with read-coverage-streak.mjs over the newest
-        # 40 runs of eha_care and eha-care-infra (35 MiMo councils, 0 faults):
-        # native_tokens_reasoning p50 443–1206, p90 2428–5843, p99 4336–6106, max 6106. Budget =
-        # 2x the higher p99, rounded to 1k. It bounds reasoning spend; it is NOT claimed to fix
-        # MiMo's two 900s wall-clock timeouts, which are a streaming-speed matter. The GLOBAL
-        # reasoning_max_tokens stays unset — it would replace every lens's control at once.
-        # Requires elek >= eha-v1.5.0 (object-form map); older pins reject it at preflight, and the
-        # gate (reasoning-policy.mjs) fails U9 unless MiMo's telemetry shows max-tokens at this number.
-        # AMENDED 2026-10-16 (EHAC-2844): the key follows the Design lens to mimo-v2.6-pro, spelt
-        # as in the roster (elek and reasoning-policy.mjs both strip `openrouter/`). The budget is
-        # carried forward unchanged; mimo-v2.6-pro answered the capped form with HTTP 200.
-        # AMENDED 2026-10-17 (EHAC-3622): the mimo entry leaves with mimo. glm-5.3-flash gets a
-        # 4000-token cap in the same form. Direct probes (coord session, same OpenRouter account,
-        # the same 45 KB review prompt) found glm's CI failures were REASONING RUNAWAY, not
-        # routing:
-        #  - Uncapped through pi: 1.9k-15.7k reasoning tokens, 21-269 s, all on GMICloud. Pi's
-        #    named thinking does NOT bound it (low reached 18.7k).
-        #  - Capped at reasoning.max_tokens 4000: 4/4 in 13-40 s, 472-1151 reasoning tokens, JSON
-        #    parsed; the routing also moved off GMICloud. At 2000: 3/3 in 24-34 s.
-        # How elek 061c438 applies it (src/openrouter-reasoning.ts):
-        #  - :135-141 resolves this entry and builds the payload;
-        #  - :119-120 sends reasoning.max_tokens = 4000 in place of effort;
-        #  - :110-113 keeps pi's output limit unchanged as max_tokens. That limit is glm's catalog
-        #    maxTokens 943717, clamped to the context window less the prompt (pi-ai 1.1.0
-        #    simple-options.js:5-9, :23), so it is far above cap + answer room.
-        # U9 (reasoning-policy.mjs) fails unless glm's telemetry shows max-tokens at 4000. The
-        # other models are unlisted and stay `effort`.
-        # EHAC-4082: MiniMax M3 and GLM 5.3 support named effort in OpenRouter's
-        # 2026-11-04 model metadata. Leave them unlisted (effort); preserve Design's cap.
-        default: '{"openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000}}'
-        description: 'Canonical OpenRouter model capability map: effort (default), enabled (provider-default reasoning, with the unchanged output limit sent as max_tokens), or {"mode": ..., "max_tokens": N} to cap that model alone.'
+        # EHAC-3622. GLM Flash keeps its measured 4,000-token reasoning cap.
+        # DeepSeek Flash and GLM 5.3 use named effort.
+        default: '{"openrouter/deepseek/deepseek-v4.1-flash":"effort","openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":"effort"}'
+        description: 'Canonical OpenRouter reasoning modes and optional reasoning token limits by model.'
+      openrouter_model_max_tokens:
+        type: string
+        default: '{"openrouter/deepseek/deepseek-v4.1-flash":16384,"openrouter/z-ai/glm-5.3-flash":16384,"openrouter/z-ai/glm-5.3":16384}'
+        description: 'Canonical OpenRouter output caps by model, including reasoning and visible output.'
+      skip_repeated_council:
+        type: boolean
+        default: true
+        description: 'Reuse a complete council for another plain @ai-review on the same PR revisions and settings.'
       validator_model:
         type: string
         # AMENDED 2026-09-20 (EHAC-2635): deepseek-v4-pro -> the dated deepseek-v4-pro-0813
@@ -280,17 +239,8 @@ on:
         # exists for the worst case, not the typical one.
       cost_rates:
         type: string
-        # EHAC-4082: explicit rates keep new model ids in elek's cost estimate instead of
-        # allowing an unknown model to count as zero. USD per million uncached input/output.
-        # OpenRouter public endpoint metadata, fetched 2026-11-04: MiniMax M3's
-        # highest listed rates across 13 endpoints are 0.60:2.40; GLM 5.3's across 48 endpoints
-        # are 2.80:8.80 (including premium routes). Use these conservative ceilings rather than
-        # the catalog's lowest/promotional endpoint. This is an estimate, not a provider lock.
-        # sources: /api/v1/models/minimax/minimax-m3/endpoints and
-        # /api/v1/models/z-ai/glm-5.3/endpoints on openrouter.ai.
-        # Existing DeepSeek V4.1 Flash and GLM 5.3 Flash rates stay unchanged. No orphan rate
-        # remains for failed M3.1 Flash or removed DeepSeek V4 Pro 0813.
-        default: 'openrouter/minimax/minimax-m3=0.60:2.40,openrouter/deepseek/deepseek-v4.1-flash=0.30:1.20,openrouter/z-ai/glm-5.3-flash=0.15:0.50,openrouter/z-ai/glm-5.3=2.80:8.80'
+        # Estimated from the highest observed prices among public routes within the default ceiling.
+        default: 'openrouter/deepseek/deepseek-v4.1-flash=0.45:1.80,openrouter/z-ai/glm-5.3-flash=0.225:0.75,openrouter/z-ai/glm-5.3=1.40:4.40'
         description: 'Per-model cost rates as model=inputPerMillion:outputPerMillion, comma-separated.'
       mode:
         type: string
@@ -452,27 +402,10 @@ on:
           gate accepts.
       openrouter_provider_preferences:
         type: string
-        # NO DEFAULT, deliberately. Absent means elek sends no `provider` object at all and
-        # OpenRouter routes exactly as it does today, so every caller that does not opt in is
-        # byte-identical to before. A default here would change routing for twelve repos that
-        # never asked for it.
-        description: >
-          EHAC-2280. OpenRouter provider-routing preferences, as a JSON OBJECT STRING, passed
-          through to elek and merged into the request's `provider` field.
-
-          WHY THIS EXISTS. EHAC-2280's premise is that unmanaged routing — not model choice —
-          drives the 600s/900s exhaustion, and elek run 32527705565 produced the first hard
-          number behind it: two concurrent observations of the SAME endpoint (`deepinfra/fp8`),
-          seconds apart, reported generation times of 386 ms and 10,277 ms. A ~26x swing on one
-          named endpoint, LARGER than the 8.8x spread measured between two different endpoints.
-
-          That measurement is also why `order` pinning is not the answer and is rejected in
-          CONTEXT: the pinned endpoint is itself wildly variable under load, so pinning trades a
-          latency problem for an availability problem and does not even fix the latency.
-
-          Parsed FAIL-CLOSED in elek: unparseable JSON, a non-object, or any key outside the
-          thirteen documented OpenRouter routing keys refuses the run rather than silently
-          routing unmanaged. Keep `allow_fallbacks` true — see the caller's own comment for why.
+        description: >-
+          OpenRouter provider-routing JSON in the request's provider field.
+          Custom routing can lower the shared ceilings of USD 1.40 prompt and USD 4.40
+          completion per million tokens.
       reasoning_max_tokens:
         type: string
         # No default: provider acceptance alone does not establish budget enforcement.
@@ -570,7 +503,51 @@ permissions:
   pull-requests: write
 
 jobs:
+  repeat-gate:
+    name: Council repeat gate
+    if: >-
+      inputs.skip_repeated_council && inputs.review_strategy == 'council' &&
+      github.event_name == 'issue_comment' && github.event.action == 'created' &&
+      github.event.issue.pull_request.url != '' && contains(github.event.comment.body, '@ai-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.record.outputs.head }}
+      base_sha: ${{ steps.record.outputs.base_sha }}
+      record_url: ${{ steps.record.outputs.record_url }}
+    steps:
+      - name: Checkout repeat gate scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/ai-review-coverage
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Find a complete council for these revisions and inputs
+        id: record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_INPUTS: ${{ toJSON(inputs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: node scripts/ai-review-coverage/council-repeat-gate.mjs gate
+
   review:
+    needs: repeat-gate
+    # Optional lookup failures leave the paid review available.
+    if: ${{ !cancelled() }}
     name: AI Code Review (${{ inputs.review_strategy }})
     runs-on: ubuntu-latest
     outputs:
@@ -580,6 +557,7 @@ jobs:
       # what we measure (core.autocrlf, diff.noprefix, .gitattributes diff drivers,
       # diff.renames, the two-dot fallback, elek's own --depth=100 shallow boundary).
       coverage_json: ${{ steps.coverage.outputs.coverage_json }}
+      repeat_url: ${{ steps.reuse.outputs.record_url }}
     # 10 min was too tight: multi-model thinking:high reviews of large diffs were
     # killed mid-run (job cancelled before posting), leaving stuck "analyzing…"
     # tracking comments. 20 gave headroom for the full-history checkout + review.
@@ -888,6 +866,51 @@ jobs:
             echo "No changed file matches ${SCOPE_PATHS} — reporting NOT_REVIEWED, not skipping the check."
           fi
 
+      - name: Verify the completed council still applies
+        id: reuse
+        if: >-
+          steps.scope.outputs.in_scope == 'true' && needs.repeat-gate.result == 'success' &&
+          needs.repeat-gate.outputs.record_url != '' &&
+          needs.repeat-gate.outputs.head == steps.pr_head.outputs.sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          EXPECTED_HEAD: ${{ needs.repeat-gate.outputs.head }}
+          EXPECTED_BASE: ${{ needs.repeat-gate.outputs.base_sha }}
+          RECORD_URL: ${{ needs.repeat-gate.outputs.record_url }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '[.head.sha, .base.sha, .state] | join(" ")') || exit 0
+          if [ "$current" = "$EXPECTED_HEAD $EXPECTED_BASE open" ]; then
+            printf 'record_url=%s\n' "$RECORD_URL" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply OpenRouter price ceilings
+        id: routing
+        if: steps.scope.outputs.in_scope == 'true' && steps.reuse.outputs.record_url == ''
+        env:
+          ROUTING_PREFERENCES: ${{ inputs.openrouter_provider_preferences }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs';
+
+          const prefs = JSON.parse(process.env.ROUTING_PREFERENCES?.trim() || '{}');
+          const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+          if (!object(prefs)) throw new Error('openrouter_provider_preferences must be a JSON object');
+          if (!Object.hasOwn(prefs, 'max_price')) prefs.max_price = {};
+          if (!object(prefs.max_price)) throw new Error('openrouter_provider_preferences.max_price must be an object');
+
+          for (const [field, ceiling] of Object.entries({ prompt: 1.4, completion: 4.4 })) {
+            const price = prefs.max_price[field] ?? ceiling;
+            const value = typeof price === 'string' && price.trim() !== '' ? Number(price) : price;
+            if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+              throw new Error(`max_price.${field} must be a nonnegative price`);
+            }
+            prefs.max_price[field] = Math.min(value, ceiling);
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, `preferences=${JSON.stringify(prefs)}\n`);
+          NODE
+
       - name: Pin elek's tsconfig
         # DL-20261023-460 audit (b). elek's action runs `tsx run.ts` with the workspace (the PR
         # head) as its working directory, and tsx reads tsconfig.json from there by default. A PR
@@ -896,7 +919,7 @@ jobs:
         # TSX_TSCONFIG_PATH at this file instead: elek's own compilerOptions (elek tsconfig.json at
         # the pinned SHA), with nothing path-relative (no paths, baseUrl, extends or file lists).
         # Same condition as the elek step, so it exists whenever elek runs.
-        if: steps.scope.outputs.in_scope == 'true'
+        if: steps.scope.outputs.in_scope == 'true' && steps.reuse.outputs.record_url == ''
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/elek-tsconfig.json" <<'JSON'
@@ -917,13 +940,13 @@ jobs:
       - name: AI Code Review via OpenRouter
         # EHAC-2060: conditional on the STEP, never on the job — the coverage job must still
         # run and still publish a verdict. `needs.review.result` stays `success`.
-        if: steps.scope.outputs.in_scope == 'true'
+        if: steps.scope.outputs.in_scope == 'true' && steps.reuse.outputs.record_url == ''
         # `id: review` is load-bearing (EHAC-2057 Fault 4): elek's action.yml has declared
         # review_summary_json / review_summary_path / input_tokens / output_tokens /
         # cost_usd / conclusion as outputs at EVERY ref, and all of them were unreachable
         # purely for want of a step id. The coverage measurement below consumes them.
         id: review
-        uses: EHA-Clinics/elek@0e3dfd02af316d264f2c99c489598b9682500a19 # Elek #26-#31, untagged main: #26 full-budget distinct-model retries (a timeout retry gets min(R, remaining) instead of R/2; provider_transient moves to a DISTINCT model) and first_turn_timeout_seconds (default 0 = disabled); #27 clears every high audit advisory in the review runtime; #28 a lens whose every tool call failed is `tool_access`, not a clean pass; #29 prompt usage recorded over every turn, cache included (promptUsage telemetry); #30 packs the Tests lens's prompt tests-first (leadTier, the packer moved); #31 elek compiles with its own tsconfig (--tsconfig), never the workspace's; on top of #25 eha-v1.9.0: max_turns failover for the advisor and the final synthesis, the turn budget in the system prompt, modelRuns[].findingsCount; on top of #24 eha-v1.8.0: final-synthesis failover; on top of #19-#23 eha-v1.7.0: pi 1.1.0, source-first fair packing, U4 reviewed-head fields, validator-review invalid_output failover, one-shot lens timeout retry
+        uses: EHA-Clinics/elek@de201a59e70a4c461247d31eae8ea342a99ae3ef # D-495, Elek #32 (summed council usage and per-model output limits)
         with:
           # pi's native openrouter adapter — elek's tested path. The OpenAI-compatible
           # Databricks AI Gateway (provider: openai) hung pi indefinitely on tool-enabled
@@ -1018,8 +1041,9 @@ jobs:
           # EHAC-2280. Both UNSET fleet-wide unless a caller opts in; see the input
           # declarations for the measurement behind the routing knob and for why the
           # reasoning cap ships unset.
-          openrouter_provider_preferences: ${{ inputs.openrouter_provider_preferences }}
+          openrouter_provider_preferences: ${{ steps.routing.outputs.preferences }}
           openrouter_model_reasoning_modes: ${{ inputs.openrouter_model_reasoning_modes }}
+          openrouter_model_max_tokens: ${{ inputs.openrouter_model_max_tokens }}
           reasoning_max_tokens: ${{ inputs.reasoning_max_tokens }}
           sticky_comment: true
           # Structural safety: elek's MCP server only exposes create_inline_comment
@@ -1091,13 +1115,15 @@ jobs:
         # coverage record, and the producer itself can never exit non-zero.
         if: always()
         env:
+          REPEAT_RECORD_URL: ${{ steps.reuse.outputs.record_url }}
+          PR_NUMBER: ${{ github.event.issue.number }}
           REVIEW_SUMMARY_JSON: ${{ steps.review.outputs.review_summary_json }}
           REVIEW_CONCLUSION: ${{ steps.review.outputs.conclusion }}
           REVIEW_INPUT_TOKENS: ${{ steps.review.outputs.input_tokens }}
           REVIEW_COST_USD: ${{ steps.review.outputs.cost_usd }}
           # The LITERAL pinned SHA, not an expression: this is what makes branch U1 detect a
           # future elek bump that forgets to re-verify elek-prompt-budget.mjs.
-          ELEK_REF: 0e3dfd02af316d264f2c99c489598b9682500a19
+          ELEK_REF: de201a59e70a4c461247d31eae8ea342a99ae3ef
           REQUESTED_STRATEGY: ${{ inputs.review_strategy }}
           ACTOR_FILTER: ${{ inputs.actor_filter }}
           # EHAC-2103: the CONFIGURED council, so the coverage record can put what we asked for
@@ -1211,6 +1237,8 @@ jobs:
         env:
           REVIEW_RESULT: ${{ needs.review.result }}
           COVERAGE_JSON: ${{ needs.review.outputs.coverage_json }}
+          REPEAT_RECORD_URL: ${{ needs.review.outputs.repeat_url }}
+          PR_NUMBER: ${{ github.event.issue.number }}
           # EHAC-2231. The same declared value the producer and elek received. The asserter
           # re-derives the quorum verdict from the recorded runs independently — it never trusts
           # elek's own status — and fails closed with a distinct policy-drift reason if the
@@ -1218,3 +1246,44 @@ jobs:
           OPENROUTER_MODEL_REASONING_MODES: ${{ inputs.openrouter_model_reasoning_modes }}
           COUNCIL_MAX_DEGRADED: ${{ inputs.max_degraded_lenses }}
         run: node .ai-review-gate/scripts/ai-review-coverage/assert-review-coverage.mjs
+
+  council-record:
+    name: Council record
+    needs: [review, coverage-gate]
+    if: >-
+      always() && inputs.skip_repeated_council && inputs.review_strategy == 'council' &&
+      needs.review.outputs.repeat_url == '' &&
+      ((github.event_name == 'issue_comment' && github.event.issue.pull_request.url != '' && contains(github.event.comment.body, inputs.trigger_phrase)) ||
+       github.event_name == 'pull_request' ||
+       (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, inputs.trigger_phrase)))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repeat gate scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/ai-review-coverage
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Publish or clear the council record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_INPUTS: ${{ toJSON(inputs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
+          PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          REVIEW_RESULT: ${{ needs.coverage-gate.result == 'success' && needs.review.result || 'failure' }}
+          COVERAGE_JSON: ${{ needs.review.outputs.coverage_json }}
+        run: node scripts/ai-review-coverage/council-repeat-gate.mjs record
