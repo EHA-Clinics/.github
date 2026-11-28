@@ -14,7 +14,7 @@ unavailable.
 
 A council runs four lenses in parallel. Risk and Operations use DeepSeek V4.1 Flash. Design and Tests use GLM 5.3 Flash, which keeps its 4,000-token reasoning budget. Each lens's next-distinct retry crosses families. GLM 5.3 runs the independent audit, and DeepSeek V4.1 Flash synthesizes the final review. The default is 40 turns per attempt. The OpenRouter request caps total output at 16,384 tokens for these models and uses the default provider price ceiling.
 
-The first caller councils will verify review quality and routing on the new roster. The coverage record includes summed costs across turns and attempts. A repeat links to the completed council in the check summary. Its coverage artifact records the reuse without claiming a new review.
+The first caller councils will verify review quality and routing on the new roster. The coverage record includes summed costs across turns and attempts. A repeat links to the completed council in the check summary. Its coverage artifact records the reuse without claiming a new review. The review job reads the prior Actions run and its coverage artifact before accepting a repeat. Callers authorize that read with `actions: read`. A failed API or artifact read runs a fresh council.
 
 The engine talks to models through **OpenRouter direct** (`provider: openrouter`), not the Databricks AI Gateway. OpenRouter is elek's tested path for tool-enabled reasoning models.
 
@@ -24,6 +24,10 @@ The engine talks to models through **OpenRouter direct** (`provider: openrouter`
 jobs:
   review:
     uses: EHA-Clinics/.github/.github/workflows/ai-code-review.yml@<SHA-PIN>
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
     secrets:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
     with:
@@ -62,7 +66,7 @@ jobs:
 | `openrouter_provider_preferences` | string | (unset) | Routing JSON. The workflow always enforces the shared USD 1.40 prompt and USD 4.40 completion ceilings per million tokens. Caller preferences can lower either limit. |
 | `openrouter_model_max_tokens` | string | `{"openrouter/deepseek/deepseek-v4.1-flash":16384,"openrouter/z-ai/glm-5.3-flash":16384,"openrouter/z-ai/glm-5.3":16384}` | Per-model ceiling for visible and reasoning output combined. A lower Pi limit is preserved. |
 | `skip_repeated_council` | boolean | `true` | Reuse a complete review after a repeat plain `@ai-review` on the same PR head, base and workflow settings. |
-| `openrouter_model_reasoning_modes` | string | `{"openrouter/deepseek/deepseek-v4.1-flash":"effort","openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":"effort"}` | Reasoning mode for each model. GLM Flash has a 4,000-token reasoning budget. |
+| `openrouter_model_reasoning_modes` | string | `{"openrouter/deepseek/deepseek-v4.1-flash":{"mode":"effort","max_tokens":8192},"openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":{"mode":"effort","max_tokens":8192}}` | Reasoning mode and budget for each default model. GLM Flash has 4,000 tokens. DeepSeek Flash and GLM 5.3 each have 8,192. |
 | `reasoning_max_tokens` | string | (unset) | Optional OpenRouter budget replacing both effort and enabled. Controls are mutually exclusive; provider support determines enforcement. A successful request does not prove a hard token ceiling. Any scheduled off/budget conflict fails preflight. Production keeps this unset. |
 | `allowed_bots` | string | (unset) | Allowlist of bot actors (`*` permits all). Bot authorship is evaluated independently from human actor trust; without this input, bot-authored PRs report `NOT_REVIEWED`. |
 | `job_timeout_minutes` | number | `35` | Wall-clock ceiling for the WHOLE review job — the reviewer wave plus the validator, not one model run. The real bound is serial: `setup + wave_cap + validator_cap`, because lenses run in parallel but the synthesis runs after them. Raised 30 → 35 (EHAC-2833) for the retry-aware guard formula. A job killed by this cap loses the coverage record entirely, so raise it **before** raising `run_timeout_seconds` or `validator_run_timeout_seconds`, never after. |

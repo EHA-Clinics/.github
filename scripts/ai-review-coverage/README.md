@@ -46,9 +46,11 @@ quality; it answers one question — *did the reviewer actually see the changed 
 | — | `needs.review.result` ∈ {`failure`, `cancelled`, `skipped`} | **1** | `::error::` |
 
 The full per-file inventory is published for attempted reviews. A repeat publishes a
-small `NOT_REVIEWED` artifact naming its prior record and stays outside the review and
-model-timeout streaks. The coverage job independently checks the workflow's reuse decision
-against that artifact before returning `REUSED`.
+small `NOT_REVIEWED` artifact that names the prior run, PR, reviewed refs and policy
+fingerprint. It stays outside the review and model-timeout streaks. Before skipping
+Elek, the repeat verifier checks the completed run and its coverage artifact through
+the Actions API and reads the current PR again. The coverage job compares the reuse
+artifact with the verified decision and live PR before returning `REUSED`.
 
 ### The UNKNOWN branches — every one exits non-zero
 

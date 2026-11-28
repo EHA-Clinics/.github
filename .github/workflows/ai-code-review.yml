@@ -92,8 +92,8 @@ on:
       openrouter_model_reasoning_modes:
         type: string
         # EHAC-3622. GLM Flash keeps its measured 4,000-token reasoning cap.
-        # DeepSeek Flash and GLM 5.3 use named effort.
-        default: '{"openrouter/deepseek/deepseek-v4.1-flash":"effort","openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":"effort"}'
+        # DeepSeek Flash and GLM 5.3 each reserve at most half the 16,384-token output limit for reasoning.
+        default: '{"openrouter/deepseek/deepseek-v4.1-flash":{"mode":"effort","max_tokens":8192},"openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":{"mode":"effort","max_tokens":8192}}'
         description: 'Canonical OpenRouter reasoning modes and optional reasoning token limits by model.'
       openrouter_model_max_tokens:
         type: string
@@ -503,53 +503,13 @@ permissions:
   pull-requests: write
 
 jobs:
-  repeat-gate:
-    name: Council repeat gate
-    if: >-
-      inputs.skip_repeated_council && inputs.review_strategy == 'council' &&
-      github.event_name == 'issue_comment' && github.event.action == 'created' &&
-      github.event.issue.pull_request.url != '' && contains(github.event.comment.body, '@ai-review')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    continue-on-error: true
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      head: ${{ steps.record.outputs.head }}
-      base_sha: ${{ steps.record.outputs.base_sha }}
-      record_url: ${{ steps.record.outputs.record_url }}
-    steps:
-      - name: Checkout repeat gate scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          sparse-checkout: scripts/ai-review-coverage
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Find a complete council for these revisions and inputs
-        id: record
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          WORKFLOW_SHA: ${{ job.workflow_sha }}
-          WORKFLOW_INPUTS: ${{ toJSON(inputs) }}
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
-          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
-          TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
-          PR_NUMBER: ${{ github.event.issue.number }}
-        run: node scripts/ai-review-coverage/council-repeat-gate.mjs gate
-
   review:
-    needs: repeat-gate
-    # Optional lookup failures leave the paid review available.
-    if: ${{ !cancelled() }}
     name: AI Code Review (${{ inputs.review_strategy }})
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
     outputs:
       # Consumed by the `AI Review Coverage` job below. Measuring inside THIS job is
       # deliberate: the producer runs in the same checkout and the same git config as elek,
@@ -557,7 +517,7 @@ jobs:
       # what we measure (core.autocrlf, diff.noprefix, .gitattributes diff drivers,
       # diff.renames, the two-dot fallback, elek's own --depth=100 shallow boundary).
       coverage_json: ${{ steps.coverage.outputs.coverage_json }}
-      repeat_url: ${{ steps.reuse.outputs.record_url }}
+      repeat_proof: ${{ steps.reuse.outcome == 'success' && steps.reuse.outputs.proof || '' }}
     # 10 min was too tight: multi-model thinking:high reviews of large diffs were
     # killed mid-run (job cancelled before posting), leaving stuck "analyzing…"
     # tracking comments. 20 gave headroom for the full-history checkout + review.
@@ -866,30 +826,56 @@ jobs:
             echo "No changed file matches ${SCOPE_PATHS} — reporting NOT_REVIEWED, not skipping the check."
           fi
 
+      - name: Checkout repeat gate scripts
+        id: repeat_source
+        if: >-
+          steps.scope.outputs.in_scope == 'true' && inputs.skip_repeated_council &&
+          inputs.review_strategy == 'council' && github.event_name == 'issue_comment' &&
+          github.event.action == 'created' && github.event.issue.pull_request.url != '' &&
+          contains(github.event.comment.body, '@ai-review')
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ai-review-gate
+          sparse-checkout: scripts/ai-review-coverage
+          persist-credentials: false
+          fetch-depth: 1
+
       - name: Verify the completed council still applies
         id: reuse
-        if: >-
-          steps.scope.outputs.in_scope == 'true' && needs.repeat-gate.result == 'success' &&
-          needs.repeat-gate.outputs.record_url != '' &&
-          needs.repeat-gate.outputs.head == steps.pr_head.outputs.sha
+        if: steps.repeat_source.outcome == 'success'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.issue.number }}
-          EXPECTED_HEAD: ${{ needs.repeat-gate.outputs.head }}
-          EXPECTED_BASE: ${{ needs.repeat-gate.outputs.base_sha }}
-          RECORD_URL: ${{ needs.repeat-gate.outputs.record_url }}
-        run: |
-          set -euo pipefail
-          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '[.head.sha, .base.sha, .state] | join(" ")') || exit 0
-          if [ "$current" = "$EXPECTED_HEAD $EXPECTED_BASE open" ]; then
-            printf 'record_url=%s\n' "$RECORD_URL" >> "$GITHUB_OUTPUT"
-          fi
+          RUN_ID: ${{ github.run_id }}
+          VERIFIED_HEAD: ${{ steps.pr_head.outputs.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_INPUTS: ${{ toJSON(inputs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
+        run: node .ai-review-gate/scripts/ai-review-coverage/council-repeat-gate.mjs gate
 
       - name: Apply OpenRouter price ceilings
         id: routing
-        if: steps.scope.outputs.in_scope == 'true' && steps.reuse.outputs.record_url == ''
+        if: steps.scope.outputs.in_scope == 'true' && (steps.reuse.outcome != 'success' || steps.reuse.outputs.proof == '')
         env:
           ROUTING_PREFERENCES: ${{ inputs.openrouter_provider_preferences }}
+          REVIEW_MODELS: ${{ inputs.review_models }}
+          PRIMARY_MODEL: ${{ inputs.model }}
+          VALIDATOR_MODEL: ${{ inputs.validator_model }}
+          ADVISOR_MODEL: ${{ inputs.advisor_model }}
+          COST_RATES: ${{ inputs.cost_rates }}
+          OUTPUT_CAPS: ${{ inputs.openrouter_model_max_tokens }}
         run: |
           node --input-type=module <<'NODE'
           import { appendFileSync } from 'node:fs';
@@ -908,6 +894,38 @@ jobs:
             }
             prefs.max_price[field] = Math.min(value, ceiling);
           }
+          const normalize = (model) => {
+            const label = model.trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+            return label.includes('/') ? label : `openrouter/${label}`;
+          };
+          const caps = JSON.parse(process.env.OUTPUT_CAPS?.trim() || '{}');
+          if (!object(caps)) throw new Error('openrouter_model_max_tokens must be a JSON object');
+          const outputCaps = new Map(Object.entries(caps).map(([model, cap]) => [model.trim().replace(/^openrouter\//, ''), cap]));
+          const rateModels = new Set();
+          for (const entry of (process.env.COST_RATES || '').split(',')) {
+            const [model, values, extra] = entry.split('=');
+            const prices = values?.split(':');
+            if (extra === undefined && prices?.length === 2 &&
+                prices.every((value) => value.trim() && Number.isFinite(Number(value)) && Number(value) >= 0)) {
+              rateModels.add(model.trim().toLowerCase());
+            }
+          }
+          const primary = process.env.PRIMARY_MODEL || '';
+          const validator = process.env.VALIDATOR_MODEL?.trim() || primary;
+          const advisor = process.env.ADVISOR_MODEL?.trim() || validator;
+          const models = (process.env.REVIEW_MODELS || '').split(',').filter((id) => id.trim());
+          if (models.length === 0) models.push(primary);
+          models.push(validator);
+          if (!['off', 'none', 'false', 'disabled'].includes(advisor.toLowerCase())) models.push(advisor);
+          for (const model of new Set(models.filter((id) => id.trim()).map(normalize))) {
+            const name = model.replace(/[^a-z0-9._:/~-]/g, '?').slice(0, 128);
+            if (!rateModels.has(model)) console.log(`::warning::No configured cost rate for ${name}`);
+            const cap = outputCaps.get(model.replace(/^openrouter\//, ''));
+            if (!model.startsWith('openrouter/') || !Number.isSafeInteger(cap) || cap < 1) {
+              console.log(`::warning::No configured OpenRouter output cap for ${name}`);
+            }
+          }
+
           appendFileSync(process.env.GITHUB_OUTPUT, `preferences=${JSON.stringify(prefs)}\n`);
           NODE
 
@@ -919,7 +937,7 @@ jobs:
         # TSX_TSCONFIG_PATH at this file instead: elek's own compilerOptions (elek tsconfig.json at
         # the pinned SHA), with nothing path-relative (no paths, baseUrl, extends or file lists).
         # Same condition as the elek step, so it exists whenever elek runs.
-        if: steps.scope.outputs.in_scope == 'true' && steps.reuse.outputs.record_url == ''
+        if: steps.scope.outputs.in_scope == 'true' && (steps.reuse.outcome != 'success' || steps.reuse.outputs.proof == '')
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/elek-tsconfig.json" <<'JSON'
@@ -940,7 +958,7 @@ jobs:
       - name: AI Code Review via OpenRouter
         # EHAC-2060: conditional on the STEP, never on the job — the coverage job must still
         # run and still publish a verdict. `needs.review.result` stays `success`.
-        if: steps.scope.outputs.in_scope == 'true' && steps.reuse.outputs.record_url == ''
+        if: steps.scope.outputs.in_scope == 'true' && (steps.reuse.outcome != 'success' || steps.reuse.outputs.proof == '')
         # `id: review` is load-bearing (EHAC-2057 Fault 4): elek's action.yml has declared
         # review_summary_json / review_summary_path / input_tokens / output_tokens /
         # cost_usd / conclusion as outputs at EVERY ref, and all of them were unreachable
@@ -1058,9 +1076,8 @@ jobs:
           TSX_TSCONFIG_PATH: ${{ runner.temp }}/elek-tsconfig.json
 
       - name: Checkout coverage gate scripts
-        # Placed AFTER elek so this extra directory is never in view of elek's read/grep
-        # tools. It cannot affect elek's own measurement either way: `git diff
-        # origin/base...origin/head` is a ref-to-ref diff and ignores untracked paths.
+        # Measure from the same trusted workflow SHA on every outcome, including when
+        # the early optional repeat verifier could not check out its scripts.
         #
         # `if: always()` is load-bearing and was missing. A step with no `if:` defaults to
         # `success()`, so whenever the elek step FAILED this checkout silently skipped — and
@@ -1115,8 +1132,15 @@ jobs:
         # coverage record, and the producer itself can never exit non-zero.
         if: always()
         env:
-          REPEAT_RECORD_URL: ${{ steps.reuse.outputs.record_url }}
+          REPEAT_PROOF: ${{ steps.reuse.outcome == 'success' && steps.reuse.outputs.proof || '' }}
           PR_NUMBER: ${{ github.event.issue.number }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_INPUTS: ${{ toJSON(inputs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
           REVIEW_SUMMARY_JSON: ${{ steps.review.outputs.review_summary_json }}
           REVIEW_CONCLUSION: ${{ steps.review.outputs.conclusion }}
           REVIEW_INPUT_TOKENS: ${{ steps.review.outputs.input_tokens }}
@@ -1237,8 +1261,11 @@ jobs:
         env:
           REVIEW_RESULT: ${{ needs.review.result }}
           COVERAGE_JSON: ${{ needs.review.outputs.coverage_json }}
-          REPEAT_RECORD_URL: ${{ needs.review.outputs.repeat_url }}
+          REPEAT_PROOF: ${{ needs.review.outputs.repeat_proof }}
           PR_NUMBER: ${{ github.event.issue.number }}
+          GITHUB_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_INPUTS: ${{ toJSON(inputs) }}
           # EHAC-2231. The same declared value the producer and elek received. The asserter
           # re-derives the quorum verdict from the recorded runs independently — it never trusts
           # elek's own status — and fails closed with a distinct policy-drift reason if the
@@ -1252,7 +1279,7 @@ jobs:
     needs: [review, coverage-gate]
     if: >-
       always() && inputs.skip_repeated_council && inputs.review_strategy == 'council' &&
-      needs.review.outputs.repeat_url == '' &&
+      needs.review.outputs.repeat_proof == '' &&
       ((github.event_name == 'issue_comment' && github.event.issue.pull_request.url != '' && contains(github.event.comment.body, inputs.trigger_phrase)) ||
        github.event_name == 'pull_request' ||
        (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, inputs.trigger_phrase)))

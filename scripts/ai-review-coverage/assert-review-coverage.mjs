@@ -46,7 +46,7 @@ import { reasoningProblems } from './reasoning-policy.mjs';
 import { appendFileSync } from 'node:fs';
 import { basename } from 'node:path';
 
-import { isReusedCouncilRecord, repeatLink, reusedCouncilRecord } from './council-repeat-gate.mjs';
+import { fetchReusePull, isReusedCouncilRecord, reusedCouncilRecord, reuseMatchesPull, verifiedReuseInput } from './council-repeat-gate.mjs';
 import { ELEK_REF_VERIFIED } from './elek-prompt-budget.mjs';
 import {
   NOT_REVIEWED_REASONS,
@@ -542,17 +542,17 @@ export function describeBrokenReviewEvidence(coverageRaw) {
  * @param {{reviewResult: string|undefined, coverageRaw: string|undefined}} args
  * @returns {{exitCode: number, verdict: string, lines: string[], summary: string[]}}
  */
-export function evaluate({ reviewResult, coverageRaw, env = process.env }) {
+export function evaluate({ reviewResult, coverageRaw, reusePr, env = process.env }) {
   const maxDegraded = readCouncilMaxDegraded(env);
   const lines = [];
   const summary = ['## AI Review Coverage — gate', ''];
   const result = String(reviewResult ?? '').trim();
 
-  const reused = env.GITHUB_REPOSITORY && env.PR_NUMBER && repeatLink(env.REPEAT_RECORD_URL, env.GITHUB_REPOSITORY, env.PR_NUMBER);
-  if (result === 'success' && env.GITHUB_EVENT_NAME === 'issue_comment' && reused &&
+  const reused = verifiedReuseInput(env);
+  if (result === 'success' && reused && reuseMatchesPull(reused, reusePr) &&
       String(coverageRaw ?? '').trim() === JSON.stringify(reusedCouncilRecord(reused))) {
-    lines.push(`::notice::Reused a complete council on the unchanged PR. ${reused}`);
-    summary.push(`[Complete council record](${reused}) reused for this unchanged PR.`);
+    lines.push(`::notice::Reused a complete council on the unchanged PR. ${reused.url}`);
+    summary.push(`[Complete council record](${reused.url}) reused for this unchanged PR.`);
     return { exitCode: 0, verdict: 'REUSED', lines, summary };
   }
 
@@ -905,7 +905,10 @@ if (invokedDirectly && process.env.REVIEW_RECORD_SET_JSON !== undefined) {
   for (const line of lines) out(line);
   process.exit(exitCode);
 } else if (invokedDirectly) {
+  const reuse = verifiedReuseInput(process.env);
+  const reusePr = reuse ? await fetchReusePull(reuse, process.env).catch(() => null) : null;
   const { exitCode, verdict, lines, summary } = evaluate({
+    reusePr,
     reviewResult: process.env.REVIEW_RESULT,
     coverageRaw: process.env.COVERAGE_JSON,
   });

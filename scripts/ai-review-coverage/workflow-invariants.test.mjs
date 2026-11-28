@@ -116,7 +116,10 @@ describe('the AI Review Coverage job cannot be suppressed and cannot be skipped'
   });
 
   it('does not request `actions: read` (U3 comes from review_summary_json, not the log API)', () => {
-    expect(withoutComments(source())).not.toContain('actions: read');
+    expect(withoutComments(gate().block)).not.toContain('actions: read');
+    const readers = [...withoutComments(source()).matchAll(/^    permissions:\n      actions: read$/gm)];
+    expect(readers).toHaveLength(1);
+    expect(jobBlock(source(), /^ {4}name: AI Code Review \(/).block).toMatch(/^      actions: read$/m);
   });
 });
 
@@ -161,7 +164,7 @@ describe('the review job exports the coverage record', () => {
   it('resolves review scope in a step, so an out-of-scope PR still reports', () => {
     const block = review().block;
     expect(block).toContain('id: scope');
-    expect(block).toMatch(/^ {8}if: steps\.scope\.outputs\.in_scope == 'true' && steps\.reuse\.outputs\.record_url == ''\s*$/m);
+    expect(block).toMatch(/^ {8}if: steps\.scope\.outputs\.in_scope == 'true' && \(steps\.reuse\.outcome != 'success' \|\| steps\.reuse\.outputs\.proof == ''\)\s*$/m);
     expect(block).toMatch(/^ {10}SKIP_REASON: \$\{\{ steps\.scope\.outputs\.skip_reason \}\}\s*$/m);
   });
 
@@ -179,7 +182,7 @@ describe('the review job exports the coverage record', () => {
     // A job-level `if:` here would skip the coverage job too (it `needs: review`), which is
     // exactly the absence-not-green failure this work exists to remove.
     const jobIfs = review().lines.filter((line) => /^ {4}if:/.test(line));
-    expect(jobIfs).toEqual(['    if: ${{ !cancelled() }}']);
+    expect(jobIfs).toEqual([]);
   });
 
   // EHAC-2294 — bot AUTHORSHIP is decided here, and it has to be, because elek decides it
@@ -287,6 +290,24 @@ describe('council model configuration', () => {
     ]);
     expect(new Set(models).size).toBe(2);
     expect(stringInputDefault('validator_model')).toBe('openrouter/deepseek/deepseek-v4.1-flash');
+  });
+
+  // Independence: the validator is not also a reviewer lens, so it audits opinions it did not
+  // write. Kept as its own case so a lesion on it is not hidden behind the roster pin above.
+  // AMENDED 2026-10-17 (EHAC-3622, owner's final roster): STRICT for every lens. The Tests
+  // exception is gone with v4.1-flash's Tests slot, so no lens's first attempt may run the
+  // validator's model.
+  // FAILOVER RETRIES ARE DELIBERATELY NOT CHECKED. Standing owner ruling 2026-10-17
+  // (EHAC-3622), Adam: "Allow it for any lens." Any lens's one failover retry may land on the
+  // validator's model. No chain does under this roster (glm -> minimax -> glm), but a check
+  // would still be a gate the ruling forbids from failing. What constrains a failover target is
+  // the evidence case below.
+  it('keeps every lens off the validator model on its first attempt', () => {
+    const roster = stringInputDefault('review_models').split(',').map((model) => model.trim());
+    const LENSES = ['risk', 'design', 'tests', 'operations'];
+    const validator = modelIdentity(stringInputDefault('validator_model'));
+    const sharing = LENSES.filter((lens, i) => modelIdentity(roster[i]) === validator);
+    expect(sharing, `lens(es) on the validator model: ${sharing.join(', ')}`).toEqual([]);
   });
 
   // EHAC-3622 (2026-10-17, owner's final roster "glm tests + v4-pro audit"). The independent
@@ -509,11 +530,18 @@ describe('caller-shape guard is wired and cannot be silently suppressed (EHAC-20
     expect(source()).toMatch(/^ {10}CALLER_SHAPE_MODE: (warn|enforce)$/m);
   });
 
-  it('allows failure suppression only for optional repeat bookkeeping jobs', () => {
-    const all = withoutComments(source()).split('\n');
-    const jobs = all.flatMap((line, index) => /^\s*continue-on-error:/.test(line)
-      ? [all.slice(0, index).findLast(isJobKeyLine)?.trim()] : []);
-    expect(jobs).toEqual(['repeat-gate:', 'council-record:']);
+  it('limits error suppression to the optional verifier and record', () => {
+    const suppressors = [];
+    let owner;
+    for (const line of withoutComments(source()).split('\n')) {
+      if (isJobKeyLine(line) || /^ {6}- name: /.test(line)) owner = line.trim();
+      if (/^\s*continue-on-error:/.test(line)) suppressors.push(owner);
+    }
+    expect(suppressors).toEqual([
+      '- name: Checkout repeat gate scripts',
+      '- name: Verify the completed council still applies',
+      'council-record:',
+    ]);
   });
 
   it('runs the shape check with if: always()', () => {
@@ -757,7 +785,6 @@ describe('the review job names are unchanged (observability interface contract)'
 
   it('retains the two review names alongside repeat bookkeeping', () => {
     expect(jobNames()).toEqual([
-      'Council repeat gate',
       'AI Code Review (${{ inputs.review_strategy }})',
       'AI Review Coverage',
       'Council record',
@@ -1171,6 +1198,11 @@ describe('reasoning capability policy reaches every consumer', () => {
     expect(new Set(Object.keys(modes))).toEqual(models);
     expect(new Set(Object.keys(caps))).toEqual(models);
     expect(Object.values(caps).every((limit) => limit === 16384)).toBe(true);
+    for (const [model, limit] of Object.entries(caps)) {
+      expect(Number.isSafeInteger(modes[model]?.max_tokens)).toBe(true);
+      expect(modes[model].max_tokens).toBeGreaterThan(0);
+      expect(modes[model].max_tokens).toBeLessThan(limit);
+    }
     expect(source()).toMatch(/^ {6}max_turns:\n {8}type: number\n {8}default: 40$/m);
   });
 
