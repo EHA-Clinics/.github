@@ -217,6 +217,7 @@ describe('the fork-PR trigger gate runs the shipped step', () => {
 describe('the gate is wired where it can act', () => {
   const reviewSteps = () =>
     source()
+      .split('\n  review:\n')[1].split('\n  coverage-gate:\n')[0]
       .split('\n')
       .filter((line) => /^ {6}- name: /.test(line))
       .map((line) => line.replace(/^ {6}- name: /, ''));

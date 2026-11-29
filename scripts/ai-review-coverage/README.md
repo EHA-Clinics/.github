@@ -42,10 +42,15 @@ quality; it answers one question — *did the reviewer actually see the changed 
 | `PARTIAL_SOURCE` | **any** `promptPriority 0` file PARTIAL/ABSENT | **1** | `::error::` per file + table |
 | `UNKNOWN` | any branch U1–U6 below | **1** | `::error::` naming the branch |
 | `NOT_REVIEWED` | deterministic, allowlisted reason only | 0 | `::warning::` + banner |
+| `REUSED` | same head and base as a complete council under the same settings | 0 | link to the prior council record |
 | — | `needs.review.result` ∈ {`failure`, `cancelled`, `skipped`} | **1** | `::error::` |
 
-The **full per-file inventory is published regardless of verdict**, so softening the predicate
-later needs no new instrumentation.
+The full per-file inventory is published for attempted reviews. A repeat publishes a
+small `NOT_REVIEWED` artifact that names the prior run, PR, reviewed refs and policy
+fingerprint. It stays outside the review and model-timeout streaks. Before skipping
+Elek, the repeat verifier checks the completed run and its coverage artifact through
+the Actions API and reads the current PR again. The coverage job compares the reuse
+artifact with the verified decision and live PR before returning `REUSED`.
 
 ### The UNKNOWN branches — every one exits non-zero
 
