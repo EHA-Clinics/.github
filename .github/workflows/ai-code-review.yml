@@ -956,7 +956,7 @@ jobs:
         # cost_usd / conclusion as outputs at EVERY ref, and all of them were unreachable
         # purely for want of a step id. The coverage measurement below consumes them.
         id: review
-        uses: EHA-Clinics/elek@de201a59e70a4c461247d31eae8ea342a99ae3ef # D-495, Elek #32 (summed council usage and per-model output limits)
+        uses: EHA-Clinics/elek@bba14623b0537e37351b7a2ebbff2a88eb367dc9 # Elek #32 merged (squash bba14623)
         with:
           # pi's native openrouter adapter — elek's tested path. The OpenAI-compatible
           # Databricks AI Gateway (provider: openai) hung pi indefinitely on tool-enabled
@@ -1139,7 +1139,7 @@ jobs:
           REVIEW_COST_USD: ${{ steps.review.outputs.cost_usd }}
           # The LITERAL pinned SHA, not an expression: this is what makes branch U1 detect a
           # future elek bump that forgets to re-verify elek-prompt-budget.mjs.
-          ELEK_REF: de201a59e70a4c461247d31eae8ea342a99ae3ef
+          ELEK_REF: bba14623b0537e37351b7a2ebbff2a88eb367dc9
           REQUESTED_STRATEGY: ${{ inputs.review_strategy }}
           ACTOR_FILTER: ${{ inputs.actor_filter }}
           # EHAC-2103: the CONFIGURED council, so the coverage record can put what we asked for

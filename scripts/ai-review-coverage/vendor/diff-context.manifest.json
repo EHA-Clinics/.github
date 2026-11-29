@@ -1,7 +1,7 @@
 {
   "upstream_repo": "EHA-Clinics/elek",
   "upstream_path": "src/review/diff-context.ts",
-  "upstream_commit": "de201a59e70a4c461247d31eae8ea342a99ae3ef",
+  "upstream_commit": "bba14623b0537e37351b7a2ebbff2a88eb367dc9",
   "upstream_tag": null,
   "planned_upstream_tag": null,
   "upstream_blob_sha": "b49bb818181003eab0dd9df2a645e4138fa871f4",
@@ -9,8 +9,8 @@
   "provenance": {
     "fetched_at": "2026-11-28",
     "fetched_size_bytes": 22657,
-    "fetch_command": "gh api \"repos/EHA-Clinics/elek/contents/src/review/diff-context.ts?ref=de201a59e70a4c461247d31eae8ea342a99ae3ef\" --jq '.content' | base64 -d > scripts/ai-review-coverage/vendor/diff-context.ts",
-    "sha_command": "gh api \"repos/EHA-Clinics/elek/contents/src/review/diff-context.ts?ref=de201a59e70a4c461247d31eae8ea342a99ae3ef\" --jq '{sha: .sha, size: .size}'",
+    "fetch_command": "gh api \"repos/EHA-Clinics/elek/contents/src/review/diff-context.ts?ref=bba14623b0537e37351b7a2ebbff2a88eb367dc9\" --jq '.content' | base64 -d > scripts/ai-review-coverage/vendor/diff-context.ts",
+    "sha_command": "gh api \"repos/EHA-Clinics/elek/contents/src/review/diff-context.ts?ref=bba14623b0537e37351b7a2ebbff2a88eb367dc9\" --jq '{sha: .sha, size: .size}'",
     "sha_field": ".sha",
     "sha_source": "GitHub contents API \u2014 this is UPSTREAM'S OWN git blob identifier for those bytes. It is deliberately NOT a digest we computed over what we wrote: a self-computed hash proves only that we hashed our own bytes, so a mistaken or malicious edit that updated both the file and the digest would pass.",
     "recompute_offline": "git hash-object -t blob scripts/ai-review-coverage/vendor/diff-context.ts"

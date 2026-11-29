@@ -67,7 +67,7 @@ jobs:
       # and a non-zero assert exit. If this step ever passes trivially, the gate is vacuous.
       - name: Prove the fixture-driven red end-to-end
         env:
-          ELEK_REF: de201a59e70a4c461247d31eae8ea342a99ae3ef
+          ELEK_REF: bba14623b0537e37351b7a2ebbff2a88eb367dc9
           REQUESTED_STRATEGY: council
           EXECUTED_STRATEGY: council
           REVIEW_INPUT_TOKENS: '83000'
