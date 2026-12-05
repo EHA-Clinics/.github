@@ -544,7 +544,7 @@ describe('council model configuration', () => {
     //    telemetry; #31 makes elek pass --tsconfig to tsx. A caller-visible note: the timeout
     //    retry's new full budget is bounded by the live job clock and the existing 2R guard, so
     //    this workflow's job_timeout_minutes arithmetic does not change.
-    //  - d55b8ca carries the same evidence for distinct-model failovers. The plan,
+    //  - 7c7bf07 carries the same evidence for distinct-model failovers. The plan,
     //    distinct-model selector and roster deduplication are byte-identical. The
     //    added slow_serving branch retries the exact same model, with only the
     //    run-local ignore list expanded. The abort can happen earlier and adds no
@@ -553,7 +553,7 @@ describe('council model configuration', () => {
       '1af0b35': ['1af0b35', '061c438'],
       dc50801: ['dc50801', '1af0b35', '061c438'],
       '0e3dfd0': ['0e3dfd0', 'dc50801', '1af0b35', '061c438'],
-      'd55b8ca': ['d55b8ca', '0e3dfd0', 'dc50801', '1af0b35', '061c438'],
+      '7c7bf07': ['7c7bf07', '0e3dfd0', 'dc50801', '1af0b35', '061c438'],
     };
 
     const roster = stringInputDefault('review_models').split(',');
