@@ -279,6 +279,14 @@ function selectFailoverModel(roster, assigned) {
 
 // EHAC-2166 — the council model config, guarded on the two ways it has actually gone wrong.
 describe('council model configuration', () => {
+  it('forwards optional lens selection without changing the council job name', () => {
+    expect(stringInputDefault('review_lenses')).toBe('');
+    expect(stringInputDefault('review_strategy')).toBe('council');
+    const { block } = jobBlock(source(), /^ {4}name: AI Code Review \(\$\{\{ inputs\.review_strategy \}\}\)$/);
+    const step = block.slice(block.indexOf('      - name: AI Code Review via OpenRouter\n'));
+    expect(step).toMatch(/^ {10}review_lenses: \$\{\{ inputs\.review_lenses \}\}$/m);
+  });
+
   it('pins the council roster in lens order', () => {
     const models = stringInputDefault('review_models').split(',').map((model) => model.trim());
 
@@ -293,7 +301,7 @@ describe('council model configuration', () => {
 
   it('pins the D-510 synthesis, audit and both failover defaults', () => {
     expect(stringInputDefault('validator_model')).toBe('openrouter/z-ai/glm-5.3');
-    expect(stringInputDefault('advisor_model')).toBe('openrouter/deepseek/deepseek-v4-pro-0813');
+    expect(stringInputDefault('advisor_model')).toBe('openrouter/deepseek/deepseek-v4.1-flash-1017');
     expect(stringInputDefault('validator_failover_model')).toBe('openrouter/deepseek/deepseek-v4.1-flash');
     expect(stringInputDefault('validator_review_failover_model')).toBe('openrouter/deepseek/deepseek-v4.1-flash');
   });
@@ -333,7 +341,7 @@ describe('council model configuration', () => {
       .filter((line) => /^ {10}advisor_model: \$\{\{ inputs\.advisor_model \}\}\s*$/.test(line));
     expect(forwards, 'the elek step must forward advisor_model exactly once').toHaveLength(1);
     // The pin comes LAST so the independence assertions above are what a lesion reds on.
-    expect(advisor).toBe('openrouter/deepseek/deepseek-v4-pro-0813');
+    expect(advisor).toBe('openrouter/deepseek/deepseek-v4.1-flash-1017');
   });
 
   // EHAC-2522 (elek #22, eha-v1.7.0). The validator-review lane fails over ONCE on
@@ -391,16 +399,16 @@ describe('council model configuration', () => {
     }
   });
 
-  it('prices GLM 5.3 Flash at its highest eligible endpoint rates', () => {
+  it('prices GLM 5.3 Flash at the sampled public catalog rates', () => {
     const rates = stringInputDefault('cost_rates').split(',');
-    expect(rates).toContain('openrouter/z-ai/glm-5.3-flash=0.225:0.75');
+    expect(rates).toContain('openrouter/z-ai/glm-5.3-flash=0.0356:0.0784');
   });
 
-  it('prices the other council models within the default route ceiling', () => {
+  it('prices the other council models at the sampled public catalog rates', () => {
     const rates = stringInputDefault('cost_rates').split(',');
-    expect(rates).toContain('openrouter/deepseek/deepseek-v4.1-flash=0.45:1.80');
-    expect(rates).toContain('openrouter/z-ai/glm-5.3=1.40:4.40');
-    expect(rates).toContain('openrouter/deepseek/deepseek-v4-pro-0813=1.32:4.30');
+    expect(rates).toContain('openrouter/deepseek/deepseek-v4.1-flash=0.0503:0.48');
+    expect(rates).toContain('openrouter/z-ai/glm-5.3=0.0697:1.40');
+    expect(rates).toContain('openrouter/deepseek/deepseek-v4.1-flash-1017=0.02:0.20');
     expect(rates.some((entry) => entry.includes('minimax'))).toBe(false);
   });
 
@@ -571,17 +579,17 @@ describe('caller-shape guard is wired and cannot be silently suppressed (EHAC-20
 });
 
 describe('every gate checkout executes the called workflow commit', () => {
-  it('uses job.workflow_repository and job.workflow_sha in all four gate checkouts', () => {
-    expect(inspectGateCheckoutIdentity(source(), 4)).toEqual([]);
+  it('uses job.workflow_repository and job.workflow_sha in all five gate checkouts', () => {
+    expect(inspectGateCheckoutIdentity(source(), 5)).toEqual([]);
     expect(
-      inspectGateCheckoutIdentity(source().replace('ref: ${{ job.workflow_sha }}', 'ref: main'), 4),
+      inspectGateCheckoutIdentity(source().replace('ref: ${{ job.workflow_sha }}', 'ref: main'), 5),
     ).toEqual([expect.objectContaining({ code: 'GATE-CHECKOUT-REF' })]);
   });
 
   it('sparse-checks-out only the gate directory, with credentials not persisted', () => {
     const text = source();
-    expect([...text.matchAll(/^ {10}sparse-checkout: scripts\/ai-review-coverage\s*$/gm)]).toHaveLength(4);
-    expect([...text.matchAll(/^ {10}repository: \$\{\{ job\.workflow_repository \}\}\s*$/gm)]).toHaveLength(4);
+    expect([...text.matchAll(/^ {10}sparse-checkout: scripts\/ai-review-coverage\s*$/gm)]).toHaveLength(5);
+    expect([...text.matchAll(/^ {10}repository: \$\{\{ job\.workflow_repository \}\}\s*$/gm)]).toHaveLength(5);
     expect([...text.matchAll(/^ {10}persist-credentials: false\s*$/gm)].length).toBeGreaterThanOrEqual(5);
   });
 });

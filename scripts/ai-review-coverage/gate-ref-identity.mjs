@@ -74,7 +74,7 @@ export function gateCheckoutContexts(source) {
   const lines = String(source ?? '').split('\n');
   const checkouts = [];
   for (let index = 0; index < lines.length; index++) {
-    if (!/^- name: Checkout (coverage|repeat) gate scripts$/.test(lines[index].trim())) continue;
+    if (!/^- name: Checkout (?:(?:coverage|repeat) gate scripts|head claim verifier)$/.test(lines[index].trim())) continue;
     let end = index + 1;
     while (end < lines.length && !/^ {6}- name: /.test(lines[end])) end++;
     const block = lines.slice(index, end).join('\n');
