@@ -83,6 +83,14 @@ on:
         type: string
         default: 'council'
         description: 'elek review strategy. council = multi-lens review + validator reconciliation.'
+      review_lenses:
+        type: string
+        default: ''
+        description: 'Optional comma-separated Elek lens IDs. An empty value keeps the full council.'
+      require_head_claim:
+        type: boolean
+        default: false
+        description: 'Require this caller to have claimed the exact pull request head before invoking Elek.'
       review_models:
         type: string
         # D-495, in lens order: Risk, Design, Tests, Operations. Each family's
@@ -92,12 +100,12 @@ on:
       openrouter_model_reasoning_modes:
         type: string
         # EHAC-3622. GLM Flash keeps its measured 4,000-token reasoning cap.
-        # DeepSeek Flash, GLM 5.3 and DeepSeek V4 Pro 0813 each budget 8,192 of the 16,384 output tokens.
-        default: '{"openrouter/deepseek/deepseek-v4.1-flash":{"mode":"effort","max_tokens":8192},"openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":{"mode":"effort","max_tokens":8192},"openrouter/deepseek/deepseek-v4-pro-0813":{"mode":"effort","max_tokens":8192}}'
+        # DeepSeek Flash (both routes) and GLM 5.3 budget 8,192 of the 16,384 output tokens.
+        default: '{"openrouter/deepseek/deepseek-v4.1-flash":{"mode":"effort","max_tokens":8192},"openrouter/z-ai/glm-5.3-flash":{"mode":"enabled","max_tokens":4000},"openrouter/z-ai/glm-5.3":{"mode":"effort","max_tokens":8192},"openrouter/deepseek/deepseek-v4.1-flash-1017":{"mode":"effort","max_tokens":8192}}'
         description: 'Canonical OpenRouter reasoning modes and optional reasoning token limits by model.'
       openrouter_model_max_tokens:
         type: string
-        default: '{"openrouter/deepseek/deepseek-v4.1-flash":16384,"openrouter/z-ai/glm-5.3-flash":16384,"openrouter/z-ai/glm-5.3":16384,"openrouter/deepseek/deepseek-v4-pro-0813":16384}'
+        default: '{"openrouter/deepseek/deepseek-v4.1-flash":16384,"openrouter/z-ai/glm-5.3-flash":16384,"openrouter/z-ai/glm-5.3":16384,"openrouter/deepseek/deepseek-v4.1-flash-1017":16384}'
         description: 'Canonical OpenRouter output caps by model, including reasoning and visible output.'
       skip_repeated_council:
         type: boolean
@@ -111,11 +119,9 @@ on:
         description: 'Model that reconciles and validates lens findings before posting.'
       advisor_model:
         type: string
-        # D-510: DeepSeek V4 Pro 0813 audits the findings independently of the four lenses
-        # and the synthesizer. EHAC-2635: use the dated August snapshot with the explicit
-        # openrouter/ prefix. The retired floating alias resolves to the April build.
-        # The audit keeps its validator-review budget and DeepSeek V4.1 Flash failover.
-        default: 'openrouter/deepseek/deepseek-v4-pro-0813'
+        # The dated Flash 1017 route audits independently of the undated lens route
+        # and the GLM synthesizer. It keeps the D-510 audit budget and failover.
+        default: 'openrouter/deepseek/deepseek-v4.1-flash-1017'
         description: 'Model for the independent audit (advisor) lens that runs beside the reviewer lenses. Empty reuses validator_model; off, none, false or disabled skip the audit.'
       validator_review_failover_model:
         type: string
@@ -229,10 +235,9 @@ on:
         # exists for the worst case, not the typical one.
       cost_rates:
         type: string
-        # Estimated from the highest observed prices among public routes within the default ceiling.
-        # For V4 Pro 0813 (2026-11-28), the independent maxima were 1.32 prompt and
-        # 4.30 completion. https://openrouter.ai/api/v1/models/deepseek/deepseek-v4-pro-0813/endpoints
-        default: 'openrouter/deepseek/deepseek-v4.1-flash=0.45:1.80,openrouter/z-ai/glm-5.3-flash=0.225:0.75,openrouter/z-ai/glm-5.3=1.40:4.40,openrouter/deepseek/deepseek-v4-pro-0813=1.32:4.30'
+        # Public catalog estimates, sampled 2026-12-07. Native billed cost remains authoritative.
+        # Elek's cost_rates schema takes input and output prices per million tokens.
+        default: 'openrouter/deepseek/deepseek-v4.1-flash=0.0503:0.48,openrouter/z-ai/glm-5.3-flash=0.0356:0.0784,openrouter/z-ai/glm-5.3=0.0697:1.40,openrouter/deepseek/deepseek-v4.1-flash-1017=0.02:0.20'
         description: 'Per-model cost rates as model=inputPerMillion:outputPerMillion, comma-separated.'
       mode:
         type: string
@@ -921,6 +926,28 @@ jobs:
           appendFileSync(process.env.GITHUB_OUTPUT, `preferences=${JSON.stringify(prefs)}\n`);
           NODE
 
+      - name: Checkout head claim verifier
+        if: inputs.require_head_claim && steps.scope.outputs.in_scope == 'true' && (steps.reuse.outcome != 'success' || steps.reuse.outputs.proof == '')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ai-review-gate
+          sparse-checkout: scripts/ai-review-coverage
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Require the caller's exact head claim
+        if: inputs.require_head_claim && steps.scope.outputs.in_scope == 'true' && (steps.reuse.outcome != 'success' || steps.reuse.outputs.proof == '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          VERIFIED_HEAD: ${{ steps.pr_head.outputs.sha }}
+        run: node .ai-review-gate/scripts/ai-review-coverage/assert-head-claim.mjs
+
       - name: Pin elek's tsconfig
         # DL-20261023-460 audit (b). elek's action runs `tsx run.ts` with the workspace (the PR
         # head) as its working directory, and tsx reads tsconfig.json from there by default. A PR
@@ -966,6 +993,7 @@ jobs:
           # Council strategy + per-model cost control.
           review_strategy: ${{ inputs.review_strategy }}
           review_models: ${{ inputs.review_models }}
+          review_lenses: ${{ inputs.review_lenses }}
           validator_model: ${{ inputs.validator_model }}
           advisor_model: ${{ inputs.advisor_model }}
           validator_review_failover_model: ${{ inputs.validator_review_failover_model }}
