@@ -539,17 +539,18 @@ export function describeBrokenReviewEvidence(coverageRaw) {
  * Apply the coverage contract. Pure: returns the exit code and the lines to print, so the
  * decision is unit-testable without a process.
  *
- * @param {{reviewResult: string|undefined, coverageRaw: string|undefined}} args
+ * @param {{reviewResult: string|undefined, coverageRaw: string|undefined, reusePr?: any,
+ *   currentBaseSha?: string, env?: Record<string, string|undefined>}} args
  * @returns {{exitCode: number, verdict: string, lines: string[], summary: string[]}}
  */
-export function evaluate({ reviewResult, coverageRaw, reusePr, env = process.env }) {
+export function evaluate({ reviewResult, coverageRaw, reusePr, currentBaseSha, env = process.env }) {
   const maxDegraded = readCouncilMaxDegraded(env);
   const lines = [];
   const summary = ['## AI Review Coverage — gate', ''];
   const result = String(reviewResult ?? '').trim();
 
   const reused = verifiedReuseInput(env);
-  if (result === 'success' && reused && reuseMatchesPull(reused, reusePr) &&
+  if (result === 'success' && reused && reuseMatchesPull(reused, reusePr, currentBaseSha) &&
       String(coverageRaw ?? '').trim() === JSON.stringify(reusedCouncilRecord(reused))) {
     lines.push(`::notice::Reused a complete council on the unchanged PR. ${reused.url}`);
     summary.push(`[Complete council record](${reused.url}) reused for this unchanged PR.`);
@@ -906,9 +907,9 @@ if (invokedDirectly && process.env.REVIEW_RECORD_SET_JSON !== undefined) {
   process.exit(exitCode);
 } else if (invokedDirectly) {
   const reuse = verifiedReuseInput(process.env);
-  const reusePr = reuse ? await fetchReusePull(reuse, process.env).catch(() => null) : null;
+  const reusePull = reuse ? await fetchReusePull(reuse, process.env).catch(() => null) : null;
   const { exitCode, verdict, lines, summary } = evaluate({
-    reusePr,
+    ...reusePull,
     reviewResult: process.env.REVIEW_RESULT,
     coverageRaw: process.env.COVERAGE_JSON,
   });
