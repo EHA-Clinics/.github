@@ -78,7 +78,7 @@ export function recordOf(c) {
  * job whose coverage record is a healthy COMPLETE issue_comment council, reviewed on the measured
  * head (remote or head diff source) against the pull request's current base.
  */
-export function decideCouncilRecord({ reviewResult, record, pr, policy, runId, attempt, repository, number, plainRequest }) {
+export function decideCouncilRecord({ reviewResult, record, pr, currentBaseSha, policy, runId, attempt, repository, number, plainRequest }) {
   const prBase = pr?.base?.ref;
   const clear = (/** @type {string} */ reason) => ({ action: /** @type {const} */ ('clear'), reason });
   if (reviewResult !== 'success') return clear(`the council job result is ${String(reviewResult)}, not success`);
@@ -99,8 +99,10 @@ export function decideCouncilRecord({ reviewResult, record, pr, policy, runId, a
   const reviewed = refs[RECORD_FIELDS.reviewedHead];
   const source = refs[RECORD_FIELDS.diffSource];
   if (pr?.state !== 'open' || pr.head?.sha !== reviewed) return clear('the current head differs from the reviewed head');
-  const baseSha = pr.base?.sha;
-  if (!SHA40.test(String(baseSha ?? '')) || refs.reviewed_base_sha !== baseSha || refs.base_sha_git !== baseSha) {
+  if (typeof currentBaseSha !== 'string' || !SHA40.test(currentBaseSha)) {
+    return clear('the live base commit could not be verified');
+  }
+  if (refs.reviewed_base_sha !== currentBaseSha || refs.base_sha_git !== currentBaseSha) {
     return clear('the reviewed and measured base must equal the current base commit');
   }
   if (!SHA256.test(String(policy ?? ''))) return clear('the workflow policy was not verified');
@@ -114,7 +116,7 @@ export function decideCouncilRecord({ reviewResult, record, pr, policy, runId, a
   }
   const run = String(runId ?? '');
   if (!RUN_ID.test(run)) return clear('the run id is not a number');
-  return { action: 'publish', head: reviewed, base: prBase, baseSha, policy, run };
+  return { action: 'publish', head: reviewed, base: prBase, baseSha: currentBaseSha, policy, run };
 }
 
 /**
@@ -124,13 +126,12 @@ export function decideCouncilRecord({ reviewResult, record, pr, policy, runId, a
  * run the council again (skipping it would leave the run's latest attempt with a skipped council
  * job, which Review Evidence rejects, so the re-run would erase the evidence it repeats).
  */
-export function decideCouncilRepeat({ event, pr, comments, now, repository, runId, policy, number }) {
+export function decideCouncilRepeat({ event, pr, currentBaseSha, comments, now, repository, runId, policy, number }) {
   const run = (/** @type {string} */ reason) => ({ skip: false, reason });
   if (event !== 'issue_comment') return run(`a ${String(event)} request is never skipped`);
   if (pr === null || typeof pr !== 'object' || pr.state !== 'open') return run('the pull request is not open');
   const head = pr.head?.sha;
   const base = pr.base?.ref;
-  const baseSha = pr.base?.sha;
   if (typeof head !== 'string' || !SHA40.test(head)) return run('the pull request head is not a 40-hex sha');
   if (!Array.isArray(comments)) return run('the comments could not be read');
   const records = comments.flatMap((c) => {
@@ -153,7 +154,7 @@ export function decideCouncilRepeat({ event, pr, comments, now, repository, runI
   if (!RUN_ID.test(String(runId ?? ''))) return run('this run has no run id');
   if (String(runId) === record.run) return run('this run is a re-run of the recorded council, so it runs again');
   if (record.head !== head) return run(`the record is for head ${record.head.slice(0, 7)}, not the current head ${head.slice(0, 7)}`);
-  if (record.base !== base || record.baseSha !== baseSha) return run('the base revision changed');
+  if (record.base !== base || record.baseSha !== currentBaseSha) return run('the base revision changed');
   if (record.policy !== policy) return run('the workflow policy changed');
   if (!RUN_ID.test(String(comment.id)) || !RUN_ID.test(String(number))) return run('the record has no valid comment link');
   const at = Date.parse(String(comment.updated_at));
@@ -183,7 +184,7 @@ export function decideCouncilRepeat({ event, pr, comments, now, repository, runI
   }
   return { skip: true, reason: 'a complete council is recorded for these revisions and settings',
     matched: { url: `https://github.com/${repository}/pull/${number}#issuecomment-${comment.id}`,
-      repository, number, head, base, baseSha, policy, run: record.run } };
+      repository, number, head, base, baseSha: currentBaseSha, policy, run: record.run } };
 }
 
 /**
@@ -204,6 +205,16 @@ function client({ token, apiUrl, repository, fetchImpl, signal }) {
   };
   return {
     pull: (/** @type {number} */ n) => call(`pulls/${n}`),
+    // The pull endpoint's base SHA can lag behind the actual branch tip.
+    async baseSha(/** @type {unknown} */ ref) {
+      if (typeof ref !== 'string' || !BASE_REF.test(ref)) throw new Error('the pull request has no valid base branch');
+      const live = await call(`git/ref/heads/${encodeURIComponent(ref)}`);
+      if (live?.ref !== `refs/heads/${ref}` || live.object?.type !== 'commit' ||
+          typeof live.object.sha !== 'string' || !SHA40.test(live.object.sha)) {
+        throw new Error('the base ref did not resolve to a commit');
+      }
+      return live.object.sha;
+    },
     run: (id) => call(`actions/runs/${id}`),
     artifacts: (id) => call(`actions/runs/${id}/artifacts?per_page=100`),
     /** All conversation comments, 100 per page; a full last page at the ceiling throws. */
@@ -273,9 +284,9 @@ export function verifiedReuseInput(env) {
   }
 }
 
-export function reuseMatchesPull(proof, pr) {
+export function reuseMatchesPull(proof, pr, currentBaseSha) {
   return pr?.number === proof.number && pr.state === 'open' && sameRepository(pr, proof.repository) &&
-    pr.head?.sha === proof.head && pr.base?.ref === proof.base && pr.base?.sha === proof.baseSha;
+    pr.head?.sha === proof.head && pr.base?.ref === proof.base && currentBaseSha === proof.baseSha;
 }
 
 export function reusedCouncilRecord(proof) {
@@ -311,7 +322,8 @@ function matchesCouncilIdentity(identity, { repository, number, runId, attempt, 
 export async function fetchReusePull(proof, env, fetchImpl = fetch) {
   const api = client({ token: String(env.GITHUB_TOKEN ?? ''), apiUrl: env.GITHUB_API_URL ?? 'https://api.github.com',
     repository: proof.repository, fetchImpl, signal: AbortSignal.timeout(10_000) });
-  return api.pull(proof.number);
+  const reusePr = await api.pull(proof.number);
+  return { reusePr, currentBaseSha: await api.baseSha(reusePr?.base?.ref) };
 }
 
 // The bounded archive is never extracted to disk. Read exactly one expected member.
@@ -330,7 +342,7 @@ function readCoverageArtifact({ repository, artifactId, env }) {
   return JSON.parse(raw.toString('utf8'));
 }
 
-async function verifyRecordedCouncil(api, proof, pr, env, readArtifact, now) {
+async function verifyRecordedCouncil(api, proof, pr, currentBaseSha, env, readArtifact, now) {
   const run = await api.run(proof.run);
   const defaultRef = `@refs/heads/${env.DEFAULT_BRANCH}`;
   const callerPrefix = `${proof.repository}/`;
@@ -368,7 +380,7 @@ async function verifyRecordedCouncil(api, proof, pr, env, readArtifact, now) {
       artifact.workflow_run.repository_id !== run.repository.id || artifact.workflow_run.head_repository_id !== run.head_repository.id) return false;
 
   const coverage = await readArtifact({ repository: proof.repository, artifactId: artifact.id, env });
-  return decideCouncilRecord({ reviewResult: run.conclusion, record: coverage, pr, policy: proof.policy,
+  return decideCouncilRecord({ reviewResult: run.conclusion, record: coverage, pr, currentBaseSha, policy: proof.policy,
     runId: proof.run, attempt: run.run_attempt, number: proof.number, repository: proof.repository,
     plainRequest: true }).action === 'publish';
 }
@@ -393,13 +405,18 @@ export async function runGate({ env, fetchImpl = fetch, readArtifact = readCover
       return { skip: false, reason: 'the PR does not match the checked-out review head' };
     }
     const comments = await api.comments(n);
+    const currentBaseSha = await api.baseSha(pr.base?.ref);
     const checkedAt = now();
-    decision = decideCouncilRepeat({ event: env.EVENT_NAME, pr, comments, now: checkedAt, repository, runId: env.RUN_ID, policy, number: n });
-    if (decision.skip && !await verifyRecordedCouncil(api, decision.matched, pr, env, readArtifact, checkedAt)) {
+    decision = decideCouncilRepeat({ event: env.EVENT_NAME, pr, currentBaseSha, comments, now: checkedAt,
+      repository, runId: env.RUN_ID, policy, number: n });
+    if (decision.skip && !await verifyRecordedCouncil(api, decision.matched, pr, currentBaseSha, env, readArtifact, checkedAt)) {
       return { skip: false, reason: 'the Actions run and coverage artifact did not verify' };
     }
-    if (decision.skip && !reuseMatchesPull(decision.matched, await api.pull(n))) {
-      return { skip: false, reason: 'the PR changed during repeat verification' };
+    if (decision.skip) {
+      const latest = await api.pull(n);
+      if (!reuseMatchesPull(decision.matched, latest, await api.baseSha(latest?.base?.ref))) {
+        return { skip: false, reason: 'the PR changed during repeat verification' };
+      }
     }
   } catch {
     decision = { skip: false, reason: 'repeat evidence was unavailable' };
@@ -434,9 +451,11 @@ export async function runRecord({ env, fetchImpl = fetch }) {
     const pr = await api.pull(n);
     if (!sameRepository(pr, repository)) return { code: 0, message: 'the PR head is outside this repository' };
     const policy = policyFingerprint(env.WORKFLOW_SHA, env.WORKFLOW_INPUTS);
-    const decision = decideCouncilRecord({ reviewResult: env.REVIEW_RESULT, record, pr, policy, runId: env.RUN_ID,
-      plainRequest: plainCouncilRequest(env), repository, number: n, attempt: env.GITHUB_RUN_ATTEMPT });
     const comments = await api.comments(n);
+    // An unavailable base must clear sticky evidence just like a changed base.
+    const currentBaseSha = record === null ? undefined : await api.baseSha(pr.base?.ref).catch(() => undefined);
+    const decision = decideCouncilRecord({ reviewResult: env.REVIEW_RESULT, record, pr, currentBaseSha, policy, runId: env.RUN_ID,
+      plainRequest: plainCouncilRequest(env), repository, number: n, attempt: env.GITHUB_RUN_ATTEMPT });
     const mine = comments.filter((c) => recordOf(c) !== null);
     const newest = mine.at(-1);
     // #4788 review 8: every older record comment is cleared (PATCH, the permission the sticky

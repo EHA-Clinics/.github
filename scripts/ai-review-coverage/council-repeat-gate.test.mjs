@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 
 import { describe, expect, it } from 'vitest';
 import { COMMENTS_PER_PAGE, COMMENT_PAGES_MAX, MAX_SKIPS_PER_RECORD, RECORD_MAX_AGE_MS,
-  decideCouncilRecord, policyFingerprint, recordBody, reusedCouncilRecord, runGate, runRecord } from './council-repeat-gate.mjs';
+  decideCouncilRecord, fetchReusePull, policyFingerprint, recordBody, reusedCouncilRecord, runGate, runRecord } from './council-repeat-gate.mjs';
 import { bucketReviewRecords, evaluate } from './assert-review-coverage.mjs';
 import { buildCoverage } from './measure-review-coverage.mjs';
 import { ELEK_REF_VERIFIED } from './elek-prompt-budget.mjs';
@@ -70,9 +70,11 @@ function coverage(runId = '100') {
 }
 
 function api({ pr = PR, latest = pr, comments = [COMMENT], pages, fail = false, run = RUN,
-  artifacts = ARTIFACTS, artifact, downloadFails = false } = {}) {
+  artifacts = ARTIFACTS, artifact, downloadFails = false, liveBase = BASE, latestBase = liveBase,
+  refResponse, refError } = {}) {
   const requests = [];
   let pulls = 0;
+  let refs = 0;
   return {
     requests,
     readArtifact: async () => {
@@ -83,6 +85,13 @@ function api({ pr = PR, latest = pr, comments = [COMMENT], pages, fail = false, 
       requests.push({ url, ...request });
       if (fail) return { ok: false, status: 403 };
       if (url.includes('/pulls/')) return { ok: true, json: async () => pulls++ === 0 ? pr : latest };
+      if (url.includes('/git/ref/heads/')) {
+        const ref = decodeURIComponent(url.split('/git/ref/heads/')[1]);
+        const sha = refs++ === 0 ? liveBase : latestBase;
+        return { ok: !refError, status: refError ?? 200, json: async () => refResponse ?? {
+          ref: `refs/heads/${ref}`, object: { type: 'commit', sha },
+        } };
+      }
       if (url.endsWith('/actions/runs/100')) return { ok: Boolean(run), status: run ? 200 : 404, json: async () => run };
       if (url.includes('/actions/runs/100/artifacts')) return { ok: true, json: async () => artifacts };
       if (request.method) return { ok: true, json: async () => ({}) };
@@ -120,7 +129,12 @@ describe('shared repeat gate', () => {
     ['late base-ref change', { latest: { ...PR, base: { ...PR.base, ref: 'other' } } }, {}],
     ['late head change', { latest: { ...PR, head: { ...PR.head, sha: SHA } } }, {}],
     ['push', { pr: { ...PR, head: { ...PR.head, sha: SHA } } }, {}],
-    ['new base tip', { pr: { ...PR, base: { ...PR.base, sha: SHA } } }, {}],
+    ['new base tip while REST lags', { liveBase: SHA }, {}],
+    ['base moves during evidence verification', { latestBase: SHA }, {}],
+    ['unavailable base tip', { refError: 403 }, {}],
+    ['malformed base SHA', { refResponse: { ref: 'refs/heads/main', object: { type: 'commit', sha: 'bad' } } }, {}],
+    ['non-commit base target', { refResponse: { ref: 'refs/heads/main', object: { type: 'tag', sha: BASE } } }, {}],
+    ['wrong returned base ref', { refResponse: { ref: 'refs/heads/other', object: { type: 'commit', sha: BASE } } }, {}],
     ['fork', { pr: { ...PR, head: { ...PR.head, repo: { full_name: 'other/repo' } } } }, {}],
     ['human-copied marker', { comments: [{ ...COMMENT, user: { login: 'human', type: 'User' } }] }, {}],
     ['newer tracking run', { comments: [COMMENT, { user: BOT, body: '<!-- elek-bot:lane:x --> https://github.com/example/repo/actions/runs/101' }] }, {}],
@@ -136,14 +150,36 @@ describe('shared repeat gate', () => {
     expect((await runGate({ env: { ...env, ...overrides }, ...api(options), now: () => NOW })).skip).toBe(false);
   });
 
+  it('reuses a record on the live base despite a stale REST base SHA', async () => {
+    const pr = { ...PR, base: { ...PR.base, sha: SHA } };
+    const remote = api({ pr });
+    expect(await runGate({ env, ...remote, now: () => NOW })).toMatchObject({ skip: true });
+    expect(remote.requests.filter(({ url }) => url.endsWith('/git/ref/heads/main'))).toHaveLength(2);
+  });
+
+  it('publishes the reviewed live base despite a stale REST base SHA', async () => {
+    const pr = { ...PR, base: { ...PR.base, sha: SHA } };
+    const remote = api({ pr, comments: [] });
+    const result = await runRecord({ env: { ...env, REVIEW_RESULT: 'success', COVERAGE_JSON: JSON.stringify(coverage('101')) }, ...remote });
+    expect(result).toMatchObject({ code: 0, message: expect.stringContaining('published the council record') });
+    expect(JSON.parse(remote.requests.at(-1).body).body).toContain(`base_sha=${BASE}`);
+  });
+
+  it.each([{ liveBase: SHA }, { refError: 404 }])('clears rather than publishing when the reviewed base cannot be proved (%j)', async (options) => {
+    const remote = api(options);
+    await runRecord({ env: { ...env, REVIEW_RESULT: 'success', COVERAGE_JSON: JSON.stringify(coverage('101')) }, ...remote });
+    expect(remote.requests.at(-1).method).toBe('PATCH');
+    expect(JSON.parse(remote.requests.at(-1).body).body).toContain('cleared -->');
+  });
+
   it('writes only fresh complete evidence and clears an older record after a failed review', async () => {
     const complete = coverage('101');
     expect(complete.verdict, JSON.stringify(complete.unknown_reasons)).toBe('COMPLETE');
-    const input = { reviewResult: 'success', record: complete, pr: PR, policy: POLICY, runId: '101',
+    const input = { reviewResult: 'success', record: complete, pr: PR, currentBaseSha: BASE, policy: POLICY, runId: '101',
       attempt: 1, repository: REPO, number: 42, plainRequest: true };
     expect(decideCouncilRecord(input)).toMatchObject({ action: 'publish', baseSha: BASE, policy: POLICY });
     expect(decideCouncilRecord({ ...input, record: { ...complete, verdict: 'PARTIAL_NON_SOURCE' } }).action).toBe('clear');
-    expect(decideCouncilRecord({ ...input, pr: { ...PR, base: { ...PR.base, sha: SHA } } }).action).toBe('clear');
+    expect(decideCouncilRecord({ ...input, currentBaseSha: SHA }).action).toBe('clear');
     const update = api();
     await runRecord({ env: { ...env, REVIEW_RESULT: 'success', COVERAGE_JSON: JSON.stringify(complete) }, ...update });
     expect(JSON.parse(update.requests.at(-1).body).body).toContain('run=101 verdict=COMPLETE');
@@ -210,11 +246,14 @@ describe('shared repeat gate', () => {
     expect((await runGate({ env, ...api({ comments }), now: () => NOW })).skip).toBe(extra === 0);
   });
 
-  it('reports a green reuse only for a successful unchanged-head decision with its PR link', () => {
+  it('reports a green reuse only while its live base and head still match', async () => {
     const context = { ...env, REPEAT_PROOF: JSON.stringify(PROOF) };
     const coverage = reusedCouncilRecord(PROOF);
     const coverageRaw = JSON.stringify(coverage);
-    const vote = evaluate({ reviewResult: 'success', coverageRaw, reusePr: PR, env: context });
+    const pr = { ...PR, base: { ...PR.base, sha: SHA } };
+    const remote = api({ pr });
+    const live = await fetchReusePull(PROOF, context, remote.fetchImpl);
+    const vote = evaluate({ reviewResult: 'success', coverageRaw, ...live, env: context });
     expect(bucketReviewRecords([coverage])).toEqual({ real: [], declined: [coverage], unknown: [] });
     expect(vote).toMatchObject({ exitCode: 0, verdict: 'REUSED' });
     expect(vote.summary.join('\n')).toContain(LINK);
@@ -223,6 +262,8 @@ describe('shared repeat gate', () => {
       { env: { ...context, PR_NUMBER: '43' } },
       { env: { ...context, REPEAT_PROOF: '' } },
       { reusePr: null },
+      { currentBaseSha: SHA },
+      { currentBaseSha: undefined },
       { reusePr: { ...PR, base: { ...PR.base, ref: 'other' } } },
       { reusePr: { ...PR, head: { ...PR.head, sha: SHA } } },
       { env: { ...context, WORKFLOW_INPUTS: '{}' } },
@@ -230,8 +271,15 @@ describe('shared repeat gate', () => {
       { env: { ...context, GITHUB_EVENT_NAME: 'pull_request' } },
       { coverageRaw: '{}' },
     ]) {
-      expect(evaluate({ reviewResult: 'success', coverageRaw, reusePr: PR, env: context, ...invalid }).exitCode).toBe(1);
+      expect(evaluate({ reviewResult: 'success', coverageRaw, ...live, env: context, ...invalid }).exitCode).toBe(1);
     }
+  });
+
+  it('encodes the full base branch name when rereading reuse evidence', async () => {
+    const pr = { ...PR, base: { ...PR.base, ref: 'releases/stable' } };
+    const remote = api({ pr });
+    expect(await fetchReusePull(PROOF, env, remote.fetchImpl)).toMatchObject({ reusePr: pr, currentBaseSha: BASE });
+    expect(remote.requests.at(-1).url).toBe(`https://api.github.com/repos/${REPO}/git/ref/heads/releases%2Fstable`);
   });
 
   it('persists an accounted-for reuse under the regular coverage output', () => {
