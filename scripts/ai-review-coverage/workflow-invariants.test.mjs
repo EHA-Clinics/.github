@@ -291,19 +291,19 @@ describe('council model configuration', () => {
     const models = stringInputDefault('review_models').split(',').map((model) => model.trim());
 
     expect(models).toEqual([
-      'openrouter/deepseek/deepseek-v4.1-flash',
+      'openrouter/deepseek/deepseek-v4.1-flash-1214',
       'openrouter/z-ai/glm-5.3-flash',
       'openrouter/z-ai/glm-5.3-flash',
-      'openrouter/deepseek/deepseek-v4.1-flash',
+      'openrouter/deepseek/deepseek-v4.1-flash-1214',
     ]);
     expect(new Set(models).size).toBe(2);
   });
 
   it('pins the D-510 synthesis, audit and both failover defaults', () => {
     expect(stringInputDefault('validator_model')).toBe('openrouter/z-ai/glm-5.3');
-    expect(stringInputDefault('advisor_model')).toBe('openrouter/deepseek/deepseek-v4.1-flash-1017');
-    expect(stringInputDefault('validator_failover_model')).toBe('openrouter/deepseek/deepseek-v4.1-flash');
-    expect(stringInputDefault('validator_review_failover_model')).toBe('openrouter/deepseek/deepseek-v4.1-flash');
+    expect(stringInputDefault('advisor_model')).toBe('openrouter/minimax/minimax-m3');
+    expect(stringInputDefault('validator_failover_model')).toBe('openrouter/deepseek/deepseek-v4.1-flash-1214');
+    expect(stringInputDefault('validator_review_failover_model')).toBe('openrouter/deepseek/deepseek-v4.1-flash-1214');
   });
 
   // Independence: the validator is not also a reviewer lens, so it audits opinions it did not
@@ -341,7 +341,7 @@ describe('council model configuration', () => {
       .filter((line) => /^ {10}advisor_model: \$\{\{ inputs\.advisor_model \}\}\s*$/.test(line));
     expect(forwards, 'the elek step must forward advisor_model exactly once').toHaveLength(1);
     // The pin comes LAST so the independence assertions above are what a lesion reds on.
-    expect(advisor).toBe('openrouter/deepseek/deepseek-v4.1-flash-1017');
+    expect(advisor).toBe('openrouter/minimax/minimax-m3');
   });
 
   // EHAC-2522 (elek #22, eha-v1.7.0). The validator-review lane fails over ONCE on
@@ -353,7 +353,7 @@ describe('council model configuration', () => {
     // AMENDED 2026-10-17 (EHAC-3622): the audit lane runs advisor_model (v4-pro-0813), so the
     // failover moves to deepseek-v4.1-flash. It must differ from the ADVISOR, the model the lane
     // actually runs; that is asserted in the advisor case above.
-    expect(failover).toBe('openrouter/deepseek/deepseek-v4.1-flash');
+    expect(failover).toBe('openrouter/deepseek/deepseek-v4.1-flash-1214');
     const forwards = withoutComments(source())
       .split('\n')
       .filter((line) => /^\s+validator_review_failover_model: \$\{\{ inputs\.validator_review_failover_model \}\}\s*$/.test(line));
@@ -406,10 +406,9 @@ describe('council model configuration', () => {
 
   it('prices the other council models at the sampled public catalog rates', () => {
     const rates = stringInputDefault('cost_rates').split(',');
-    expect(rates).toContain('openrouter/deepseek/deepseek-v4.1-flash=0.0503:0.48');
+    expect(rates).toContain('openrouter/deepseek/deepseek-v4.1-flash-1214=0.15:0.60');
     expect(rates).toContain('openrouter/z-ai/glm-5.3=0.0697:1.40');
-    expect(rates).toContain('openrouter/deepseek/deepseek-v4.1-flash-1017=0.02:0.20');
-    expect(rates.some((entry) => entry.includes('minimax'))).toBe(false);
+    expect(rates).toContain('openrouter/minimax/minimax-m3=0.30:1.20');
   });
 
   // EHAC-3622 (2026-10-17). This is the converse of the orphan-rate check below. An unpriced
@@ -464,8 +463,8 @@ describe('council model configuration', () => {
       [...new Set(roster.map(modelIdentity))].map((model) => [model, selectFailoverModel(roster, model)]),
     );
     expect(chain).toEqual({
-      'z-ai/glm-5.3-flash': 'deepseek/deepseek-v4.1-flash',
-      'deepseek/deepseek-v4.1-flash': 'z-ai/glm-5.3-flash',
+      'z-ai/glm-5.3-flash': 'deepseek/deepseek-v4.1-flash-1214',
+      'deepseek/deepseek-v4.1-flash-1214': 'z-ai/glm-5.3-flash',
     });
   });
 
@@ -631,7 +630,7 @@ describe('the elek step matches the verified budget model', () => {
       .split('\n')
       .filter((line) => /^ {10}validator_failover_model: \$\{\{ inputs\.validator_failover_model \}\}\s*$/.test(line));
     expect(forwards, 'the elek step must forward validator_failover_model exactly once').toHaveLength(1);
-    expect(failover).toBe('openrouter/deepseek/deepseek-v4.1-flash');
+    expect(failover).toBe('openrouter/deepseek/deepseek-v4.1-flash-1214');
   });
 
   // EHAC-3622 gap 1. elek only runs the synthesis failover when it can MEASURE the job clock

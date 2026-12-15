@@ -100,7 +100,7 @@ jobs:
                {"role":"reviewer","lensId":"risk","modelLabel":"openrouter/z-ai/glm-5.3-flash","conclusion":"success"},
                {"role":"reviewer","lensId":"design","modelLabel":"openrouter/xiaomi/mimo-v2.6-pro","conclusion":"success"},
                {"role":"reviewer","lensId":"tests","modelLabel":"openrouter/minimax/minimax-m3","conclusion":"success"},
-               {"role":"validator","modelLabel":"openrouter/deepseek/deepseek-v4.1-flash","conclusion":"success"}]}
+               {"role":"validator","modelLabel":"openrouter/deepseek/deepseek-v4.1-flash-1214","conclusion":"success"}]}
         run: |
           set -euo pipefail
           COV="$(COUNCIL_MAX_DEGRADED=1 node scripts/ai-review-coverage/measure-review-coverage.mjs \
