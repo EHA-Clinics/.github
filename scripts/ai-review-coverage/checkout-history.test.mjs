@@ -6,7 +6,7 @@
  * local origin and hold it to what elek and the coverage gate read: origin/<base>,
  * origin/<head> and HEAD, complete, and nothing that lets a wrong or partial tree through.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -30,7 +30,9 @@ const script = () => step(STEP).split('\n        run: |\n')[1].split('\n')
   .filter((line) => line === '' || line.startsWith('          ')).map((line) => line.slice(10)).join('\n');
 
 const dirs = [];
+const servers = [];
 afterEach(() => {
+  for (const server of servers.splice(0)) server.kill('SIGKILL');
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -73,14 +75,53 @@ function world() {
   return { root, origin, head, other, commit };
 }
 
+/** The same origin over HTTP, for one user and token only, as GitHub serves a private repository. */
+function privateOrigin(w, token) {
+  const source = `
+    const { createServer } = require('node:http');
+    const { spawn } = require('node:child_process');
+    const want = 'Basic ' + Buffer.from('x-access-token:' + process.env.WANT).toString('base64');
+    createServer((req, res) => {
+      if (req.headers.authorization !== want) {
+        res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="t"' });
+        return res.end();
+      }
+      const url = new URL(req.url, 'http://x');
+      const cgi = spawn('git', ['http-backend'], { env: { ...process.env,
+        GIT_PROJECT_ROOT: process.env.ROOT, GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: url.pathname,
+        QUERY_STRING: url.search.slice(1), REQUEST_METHOD: req.method, CONTENT_TYPE: req.headers['content-type'] || '',
+        CONTENT_LENGTH: req.headers['content-length'] || '', HTTP_CONTENT_ENCODING: req.headers['content-encoding'] || '',
+        GIT_PROTOCOL: req.headers['git-protocol'] || '' } });
+      req.pipe(cgi.stdin);
+      const out = [];
+      cgi.stdout.on('data', (part) => out.push(part));
+      cgi.on('close', () => {
+        const all = Buffer.concat(out);
+        const end = all.indexOf('\\r\\n\\r\\n');
+        const headers = all.subarray(0, end).toString().split('\\r\\n').map((line) => line.split(': '));
+        const status = headers.find(([name]) => name === 'Status');
+        res.writeHead(status ? parseInt(status[1], 10) : 200, Object.fromEntries(headers.filter(([name]) => name !== 'Status')));
+        res.end(all.subarray(end + 4));
+      });
+    }).listen(0, '127.0.0.1', function () { console.log(this.address().port); });`;
+  const server = spawn(process.execPath, ['-e', source], { env: { ...ENV, ROOT: w.root, WANT: token } });
+  servers.push(server);
+  return new Promise((resolve, reject) => {
+    server.stdout.once('data', (port) => resolve(`http://127.0.0.1:${String(port).trim()}/origin`));
+    server.once('exit', () => reject(new Error('the HTTP origin did not start')));
+  });
+}
+
 /** What `Checkout PR` leaves behind: only the PR head, depth 1. Then the shipped step. */
-function run(w, { pr = { base: { ref: 'main' }, head: { ref: 'lane/feature' } }, apiFails = false, expected = w.head } = {}) {
+function run(w, { base = 'main', head = 'lane/feature', live = w.head, apiFails = false, expected = w.head, url, depth = ['--depth=1'] } = {}) {
+  const pr = { base: { ref: base }, head: { ref: head, sha: live } };
   const work = join(w.root, 'work');
   mkdirSync(work);
   git(work, 'init', '-q');
   git(work, 'remote', 'add', 'origin', `file://${w.origin}`);
-  git(work, 'fetch', '-q', '--no-tags', '--depth=1', 'origin', '+refs/pull/42/head:refs/remotes/pull/42/head');
+  git(work, 'fetch', '-q', '--no-tags', ...depth, 'origin', '+refs/pull/42/head:refs/remotes/pull/42/head');
   git(work, 'checkout', '-q', '--detach', 'refs/remotes/pull/42/head');
+  if (url) git(work, 'remote', 'set-url', 'origin', url);
   const bin = join(w.root, 'bin');
   mkdirSync(bin);
   writeFileSync(join(w.root, 'pull.json'), JSON.stringify(pr));
@@ -118,6 +159,13 @@ describe('the shipped step fetches exactly what the review reads', () => {
     expect(spawnSync('git', ['cat-file', '-e', w.other], { cwd: r.work, env: ENV }).status).not.toBe(0);
   });
 
+  it('works in a workspace that is complete already', () => {
+    const w = world();
+    const r = run(w, { depth: [] });
+    expect(r.status).toBe(0);
+    expect(git(r.work, 'rev-list', '--count', 'origin/main')).toBe('3');
+  });
+
   it('works when the head branch is already deleted', () => {
     const w = world();
     git(w.origin, 'branch', '-qD', 'lane/feature');
@@ -126,7 +174,7 @@ describe('the shipped step fetches exactly what the review reads', () => {
     expect(git(r.work, 'rev-parse', 'origin/lane/feature')).toBe(w.head);
   });
 
-  it('keeps the reviewed commit when somebody pushes in between', () => {
+  it('keeps the reviewed commit when somebody pushes right after the API read', () => {
     const w = world();
     git(w.origin, 'checkout', '-q', 'lane/feature');
     const later = w.commit('later.txt', 'l\n');
@@ -140,16 +188,19 @@ describe('the shipped step fetches exactly what the review reads', () => {
     expect(git(r.work, 'rev-parse', 'HEAD')).toBe(later);
   });
 
-  it('leaves the token in no git config and no output', () => {
+  it('signs in to a private origin with the token, and leaves it in no git config and no output', async () => {
     const w = world();
-    const r = run(w);
+    const r = run(w, { url: await privateOrigin(w, TOKEN) });
+    expect(r.log).not.toContain('::error::');
+    expect(r.status).toBe(0);
+    expect(git(r.work, 'rev-list', '--count', 'origin/main')).toBe('3');
     expect(readFileSync(join(r.work, '.git/config'), 'utf8')).not.toMatch(/made-up-token|credential|extraheader/i);
     expect(r.log).not.toContain(TOKEN);
   });
 });
 
 describe('the shipped step fails loudly instead of reviewing a partial diff', () => {
-  const ref = (base, head) => ({ pr: { base: { ref: base }, head: { ref: head } } });
+  const ref = (base, head) => ({ base, head });
 
   it.each([
     ['the API read fails', { apiFails: true }],
@@ -160,6 +211,25 @@ describe('the shipped step fails loudly instead of reviewing a partial diff', ()
     const r = run(world(), options);
     expect(r.status).toBe(1);
     expect(r.log).toMatch(/::error::Could not resolve the PR base and head branch names/);
+  });
+
+  it('the head moved after it was verified, and the base already took the old head in', () => {
+    const w = world();
+    git(w.origin, 'checkout', '-q', 'lane/feature');
+    const live = w.commit('later.txt', 'l\n');
+    git(w.origin, 'checkout', '-q', 'main');
+    git(w.origin, 'merge', '-q', '--no-ff', '-m', 'takes the old head', w.head);
+    const r = run(w, { live });
+    expect(r.status).toBe(1);
+    expect(r.log).toMatch(/::error::The PR head moved after it was verified/);
+  });
+
+  it('a private origin refuses the token', async () => {
+    const w = world();
+    const r = run(w, { url: await privateOrigin(w, 'another-token') });
+    expect(r.status).not.toBe(0);
+    expect(r.log).toMatch(/Authentication failed|could not read/i);
+    expect(r.log).not.toContain(TOKEN);
   });
 
   it('the base branch is gone', () => {
