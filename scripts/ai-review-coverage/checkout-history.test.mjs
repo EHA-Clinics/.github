@@ -54,7 +54,6 @@ function world() {
   const origin = join(root, 'origin');
   mkdirSync(origin);
   git(origin, 'init', '-q', '-b', 'main');
-  git(origin, 'config', 'uploadpack.allowReachableSHA1InWant', 'true');
   const commit = (file, body) => {
     writeFileSync(join(origin, file), body);
     git(origin, 'add', '-A');
@@ -113,14 +112,15 @@ function privateOrigin(w, token) {
 }
 
 /** What `Checkout PR` leaves behind: only the PR head, depth 1. Then the shipped step. */
-function run(w, { base = 'main', head = 'lane/feature', live = w.head, apiFails = false, expected = w.head, url, depth = ['--depth=1'] } = {}) {
-  const pr = { base: { ref: base }, head: { ref: head, sha: live } };
+function run(w, { base = 'main', head = 'lane/feature', apiFails = false, meanwhile = () => {}, url, depth = ['--depth=1'] } = {}) {
+  const pr = { base: { ref: base }, head: { ref: head } };
   const work = join(w.root, 'work');
   mkdirSync(work);
   git(work, 'init', '-q');
   git(work, 'remote', 'add', 'origin', `file://${w.origin}`);
   git(work, 'fetch', '-q', '--no-tags', ...depth, 'origin', '+refs/pull/42/head:refs/remotes/pull/42/head');
   git(work, 'checkout', '-q', '--detach', 'refs/remotes/pull/42/head');
+  meanwhile(); // what happens on the server between the checkout and this step's fetch
   if (url) git(work, 'remote', 'set-url', 'origin', url);
   const bin = join(w.root, 'bin');
   mkdirSync(bin);
@@ -129,7 +129,7 @@ function run(w, { base = 'main', head = 'lane/feature', live = w.head, apiFails 
   chmodSync(join(bin, 'gh'), 0o755);
   const r = spawnSync('bash', ['-c', script()], {
     cwd: work, encoding: 'utf8',
-    env: { ...ENV, PATH: `${bin}:${ENV.PATH}`, GITHUB_REPOSITORY: 'o/r', PR_NUMBER: '42', GH_TOKEN: TOKEN, EXPECTED_SHA: expected },
+    env: { ...ENV, PATH: `${bin}:${ENV.PATH}`, GITHUB_REPOSITORY: 'o/r', PR_NUMBER: '42', GH_TOKEN: TOKEN, EXPECTED_SHA: w.head },
   });
   return { status: r.status, log: `${r.stdout}${r.stderr}`, work };
 }
@@ -174,20 +174,6 @@ describe('the shipped step fetches exactly what the review reads', () => {
     expect(git(r.work, 'rev-parse', 'origin/lane/feature')).toBe(w.head);
   });
 
-  it('keeps the reviewed commit when somebody pushes right after the API read', () => {
-    const w = world();
-    git(w.origin, 'checkout', '-q', 'lane/feature');
-    const later = w.commit('later.txt', 'l\n');
-    git(w.origin, 'update-ref', 'refs/pull/42/head', later);
-    git(w.origin, 'checkout', '-q', 'main');
-    // Checkout took the new head; the step still pins origin/<head> to the verified one, and the
-    // next step ("Assert the workspace is the reviewed head") refuses the workspace.
-    const r = run(w);
-    expect(r.status).toBe(0);
-    expect(git(r.work, 'rev-parse', 'origin/lane/feature')).toBe(w.head);
-    expect(git(r.work, 'rev-parse', 'HEAD')).toBe(later);
-  });
-
   it('signs in to a private origin with the token, and leaves it in no git config and no output', async () => {
     const w = world();
     const r = run(w, { url: await privateOrigin(w, TOKEN) });
@@ -213,13 +199,16 @@ describe('the shipped step fails loudly instead of reviewing a partial diff', ()
     expect(r.log).toMatch(/::error::Could not resolve the PR base and head branch names/);
   });
 
-  it('the head moved after it was verified, and the base already took the old head in', () => {
+  it('the head moved after the checkout and the API read, and the base already took the old head in', () => {
     const w = world();
-    git(w.origin, 'checkout', '-q', 'lane/feature');
-    const live = w.commit('later.txt', 'l\n');
-    git(w.origin, 'checkout', '-q', 'main');
-    git(w.origin, 'merge', '-q', '--no-ff', '-m', 'takes the old head', w.head);
-    const r = run(w, { live });
+    const meanwhile = () => {
+      git(w.origin, 'checkout', '-q', 'lane/feature');
+      git(w.origin, 'update-ref', 'refs/pull/42/head', w.commit('later.txt', 'l\n'));
+      git(w.origin, 'checkout', '-q', 'main');
+      git(w.origin, 'merge', '-q', '--no-ff', '-m', 'takes the old head', w.head);
+    };
+    const r = run(w, { meanwhile });
+    expect(git(r.work, 'rev-parse', 'HEAD')).toBe(w.head);
     expect(r.status).toBe(1);
     expect(r.log).toMatch(/::error::The PR head moved after it was verified/);
   });
@@ -237,9 +226,11 @@ describe('the shipped step fails loudly instead of reviewing a partial diff', ()
     expect(r.status).not.toBe(0);
   });
 
-  it('the reviewed commit does not exist', () => {
-    const r = run(world(), { expected: 'f'.repeat(40) });
+  it('the PR ref is gone', () => {
+    const w = world();
+    const r = run(w, { meanwhile: () => git(w.origin, 'update-ref', '-d', 'refs/pull/42/head') });
     expect(r.status).not.toBe(0);
+    expect(r.log).toMatch(/couldn't find remote ref refs\/pull\/42\/head/);
   });
 
   it('base and head share no history', () => {

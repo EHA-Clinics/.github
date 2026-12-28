@@ -654,7 +654,7 @@ jobs:
         run: |
           set -euo pipefail
           pr_tsv="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
-                      --jq '[.base.ref, .head.ref, .head.sha] | @tsv')" || true
+                      --jq '[.base.ref, .head.ref] | @tsv')" || true
           base_ref="$(printf '%s' "$pr_tsv" | cut -f1)"
           head_ref="$(printf '%s' "$pr_tsv" | cut -s -f2)"
           for ref in "$base_ref" "$head_ref"; do
@@ -663,14 +663,10 @@ jobs:
               exit 1
             fi
           done
-          # The base is read live, so the head must still be the live one: an old head against a
-          # newer base is a comparison this PR never had.
-          if [ "$(printf '%s' "$pr_tsv" | cut -s -f3)" != "$EXPECTED_SHA" ]; then
-            echo "::error::The PR head moved after it was verified; re-run the review on the new head."
-            exit 1
-          fi
 
-          # The head by its verified SHA, not by name: a push in between can't move it.
+          # Base and PR head in ONE fetch: both come from the same moment on the server. An old head
+          # against a newer base would be a comparison this PR never had. The PR ref, not the branch:
+          # it stays when the branch is deleted.
           # Depth 2147483647 is git's "infinite": like --unshallow, but it also accepts a workspace
           # that is complete already.
           # The single quotes are deliberate: git's helper shell reads GH_TOKEN, not this one.
@@ -679,10 +675,13 @@ jobs:
               -c credential.helper='!f() { [ "$1" = get ] || return 0; echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' \
               fetch --no-tags --no-recurse-submodules --depth=2147483647 origin \
               "+refs/heads/${base_ref}:refs/remotes/origin/${base_ref}" \
-              "+${EXPECTED_SHA}:refs/remotes/origin/${head_ref}"
+              "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/${head_ref}"
 
+          if [ "$(git rev-parse "refs/remotes/origin/${head_ref}")" != "$EXPECTED_SHA" ]; then
+            echo "::error::The PR head moved after it was verified; the new head needs its own review."
+            exit 1
+          fi
           if [ "$(git rev-parse --is-shallow-repository)" != "false" ] ||
-             [ "$(git rev-parse "refs/remotes/origin/${head_ref}")" != "$EXPECTED_SHA" ] ||
              ! git merge-base "refs/remotes/origin/${base_ref}" "$EXPECTED_SHA" > /dev/null; then
             echo "::error::Base and head history is incomplete; refusing to review a partial diff."
             exit 1
