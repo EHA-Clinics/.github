@@ -634,8 +634,58 @@ jobs:
         with:
           # Empty (not a PR) keeps the previous default.
           ref: ${{ steps.pr_head.outputs.ref }}
-          fetch-depth: 0
+          # A PR: only its head here, the history comes in the next step. fetch-depth 0 fetches
+          # EVERY branch and tag: 43 min for 786 branches on aiki (run 52278149902, 2026-12-28),
+          # 17 s for base and head alone. Not a PR: full history as before.
+          fetch-depth: ${{ steps.pr_head.outputs.sha != '' && 1 || 0 }}
           persist-credentials: false
+
+      # elek and the coverage gate read exactly origin/<base>, origin/<head> and HEAD, with
+      # history (three-dot diff). Nothing after this step fetches, so the token lives only in
+      # this step's environment: no file, no git config, no process argument.
+      # No `--filter`: left-out blobs would be fetched later, without credentials, and fail.
+      - name: Fetch base and head history
+        if: steps.pr_head.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          EXPECTED_SHA: ${{ steps.pr_head.outputs.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          pr_tsv="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
+                      --jq '[.base.ref, .head.ref] | @tsv')" || true
+          base_ref="$(printf '%s' "$pr_tsv" | cut -f1)"
+          head_ref="$(printf '%s' "$pr_tsv" | cut -s -f2)"
+          for ref in "$base_ref" "$head_ref"; do
+            if [ -z "$ref" ] || ! git check-ref-format "refs/heads/${ref}"; then
+              echo "::error::Could not resolve the PR base and head branch names; failing closed."
+              exit 1
+            fi
+          done
+
+          # Base and PR head in ONE fetch: both come from the same moment on the server. An old head
+          # against a newer base would be a comparison this PR never had. The PR ref, not the branch:
+          # it stays when the branch is deleted.
+          # Depth 2147483647 is git's "infinite": like --unshallow, but it also accepts a workspace
+          # that is complete already.
+          # The single quotes are deliberate: git's helper shell reads GH_TOKEN, not this one.
+          # shellcheck disable=SC2016
+          git -c credential.helper= \
+              -c credential.helper='!f() { [ "$1" = get ] || return 0; echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' \
+              fetch --no-tags --no-recurse-submodules --depth=2147483647 origin \
+              "+refs/heads/${base_ref}:refs/remotes/origin/${base_ref}" \
+              "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/${head_ref}"
+
+          if [ "$(git rev-parse "refs/remotes/origin/${head_ref}")" != "$EXPECTED_SHA" ]; then
+            echo "::error::The PR head moved after it was verified; the new head needs its own review."
+            exit 1
+          fi
+          if [ "$(git rev-parse --is-shallow-repository)" != "false" ] ||
+             ! git merge-base "refs/remotes/origin/${base_ref}" "$EXPECTED_SHA" > /dev/null; then
+            echo "::error::Base and head history is incomplete; refusing to review a partial diff."
+            exit 1
+          fi
 
       - name: Assert the workspace is the reviewed head
         if: steps.pr_head.outputs.sha != ''
